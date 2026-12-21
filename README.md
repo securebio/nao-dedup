@@ -141,6 +141,38 @@ cargo build --release --bin dedup_ont_fastq
   constant qualities (default 0.01); the quality scale and floor do not apply
   to these reads. The CLI reports affected reads and comparisons.
 
+#### Debug build: why comparisons were rejected
+
+Builds with the `debug-log` feature add `--debug-log PATH`, which writes a TSV
+line for every candidate comparison and for every read that starts a new
+cluster. The feature is off by default, so production builds carry none of
+this code.
+
+```bash
+cargo build --release --features debug-log --bin dedup_ont_fastq
+./target/release/dedup_ont_fastq input.fastq.gz --assignments a.tsv \
+  --debug-log debug.tsv
+```
+
+Columns are `read_idx`, `leader_idx` (0-based input positions), `strand`
+(`same`/`opposite`), `read_len`, `leader_len`, `result` and `detail`. `result`
+is `match`, `new_cluster`, or the stage that rejected the pair, in the order
+the stages run:
+
+| `result` | Meaning | `detail` |
+|---|---|---|
+| `length_cap` | Length difference exceeds the 12% whole-read cap | `length_diff`, `cap` |
+| `start_errors` / `end_errors` | More than 3 edits in the 32-base end window, even with free displacement up to `--max-end-offset` | |
+| `start_displaced` / `end_displaced` | A larger endpoint displacement aligns strictly more cheaply: the endpoints differ | `cost`, `displaced_cost` |
+| `no_budget` | Reads too short or noisy for any pair budget | |
+| `length_budget` | Length difference exceeds the pair budget | `length_diff`, `budget` |
+| `edit_distance` | Whole-read edit distance exceeds the pair budget | `budget` |
+| `match` | Read joins the leader's cluster | `distance`, `budget` |
+| `new_cluster` | No candidate matched; the read becomes a leader | `candidates` compared, seeds found at each end |
+
+A read is compared only with leaders that share seeds at both ends, so a
+`new_cluster` line with `candidates=0` means no leader got that far.
+
 For a single pass from plain or gzip stdin, write assignments only:
 
 ```bash

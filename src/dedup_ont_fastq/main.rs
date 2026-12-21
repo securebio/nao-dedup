@@ -65,6 +65,12 @@ struct Cli {
     /// Only match reads in the same orientation (for directional libraries)
     #[arg(long)]
     no_rc: bool,
+
+    /// Write a TSV line for every comparison, with the stage that rejected
+    /// it, and for every read that starts a cluster (debug-log builds only)
+    #[cfg(feature = "debug-log")]
+    #[arg(long, value_name = "PATH")]
+    debug_log: Option<PathBuf>,
 }
 
 impl Cli {
@@ -115,6 +121,8 @@ fn check_distinct_paths(cli: &Cli) -> io::Result<()> {
     let mut paths = vec![input];
     paths.extend(cli.output.as_deref());
     paths.extend(cli.assignments.as_deref());
+    #[cfg(feature = "debug-log")]
+    paths.extend(cli.debug_log.as_deref());
     let ids = paths
         .iter()
         .map(|p| identify(p))
@@ -156,10 +164,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         return Err("provide OUTPUT or --assignments".into());
     }
     // `-` means stdin only; write outputs to a path such as /dev/stdout.
-    if [&cli.output, &cli.assignments]
-        .iter()
-        .any(|p| p.as_deref() == Some(Path::new("-")))
-    {
+    #[cfg(feature = "debug-log")]
+    let outputs = [&cli.output, &cli.assignments, &cli.debug_log];
+    #[cfg(not(feature = "debug-log"))]
+    let outputs = [&cli.output, &cli.assignments];
+    if outputs.iter().any(|p| p.as_deref() == Some(Path::new("-"))) {
         return Err("outputs need a path; use /dev/stdout instead of -".into());
     }
     if cli.output.is_some()
@@ -175,6 +184,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
     eprintln!("Pass 1: Building deduplication index...");
     let mut ctx = OntDedupContext::new(dedup_params, minimizer_params);
+    #[cfg(feature = "debug-log")]
+    if let Some(path) = &cli.debug_log {
+        let file = File::create(path).map_err(|e| with_path(e, path))?;
+        ctx.set_debug_log(Box::new(BufWriter::new(file)));
+    }
     let mut n_reads = 0;
     while reader.next_record().map_err(|e| with_path(e, &cli.input))? {
         ctx.process_read_by_index(n_reads, reader.seq(), reader.qual());
@@ -184,6 +198,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     ctx.finalize();
+    #[cfg(feature = "debug-log")]
+    if let Some(path) = &cli.debug_log {
+        ctx.finish_debug_log().map_err(|e| with_path(e, path))?;
+    }
     let (total, clusters) = ctx.stats();
     let stats = ctx.detailed_stats();
     eprintln!("  Total reads: {total}");

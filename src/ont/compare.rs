@@ -11,7 +11,7 @@
 //!    `max_end_offset` is free. The inner end of the window is free, so an
 //!    indel inside the window doesn't push the alignment off its end. At most
 //!    `MAX_END_ERRORS` edits are allowed, and a strictly cheaper alignment at
-//!    a larger displacement rejects the pair (see `end_window_matches`). An
+//!    a larger displacement rejects the pair (see `check_end_window`). An
 //!    indel near an end is tolerated, but a different fragment endpoint is
 //!    not.
 //! 2. **Whole read.** The edit distance between the reads must be at most
@@ -291,15 +291,72 @@ pub(crate) fn end_windows(len: usize) -> (Range<usize>, Range<usize>) {
     (0..n, len - n..len)
 }
 
-/// Whether `a`'s ends match `b`'s, given `b`'s `end_windows`.
-pub(crate) fn ends_match(a: &[u8], b_start: &[u8], b_end: &[u8], params: &OntDedupParams) -> bool {
-    let (a_start, a_end) = end_windows(a.len());
-    if !end_window_matches(&a[a_start], b_start, params) {
-        return false;
+/// Why a candidate leader is not a duplicate of a read, by comparison stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rejection {
+    /// The length difference exceeds the whole-read cap.
+    LengthCap { cap: usize },
+    /// An endpoint window failed: the start (`at_end` false) or end.
+    Endpoint { at_end: bool, reason: EndRejection },
+    /// No nonnegative pair budget exists: the reads are too short or noisy to
+    /// rule out the protected divergence even if identical.
+    NoBudget,
+    /// The length difference exceeds the pair budget.
+    LengthBudget { budget: usize },
+    /// The whole-read edit distance exceeds the pair budget.
+    EditDistance { budget: usize },
+}
+
+impl Rejection {
+    /// Short name of the rejecting stage, for logs.
+    #[cfg(any(test, feature = "debug-log"))]
+    pub(crate) fn stage(&self) -> &'static str {
+        match self {
+            Self::LengthCap { .. } => "length_cap",
+            Self::Endpoint { at_end, reason } => match (at_end, reason) {
+                (false, EndRejection::TooManyErrors) => "start_errors",
+                (false, EndRejection::Displaced { .. }) => "start_displaced",
+                (true, EndRejection::TooManyErrors) => "end_errors",
+                (true, EndRejection::Displaced { .. }) => "end_displaced",
+            },
+            Self::NoBudget => "no_budget",
+            Self::LengthBudget { .. } => "length_budget",
+            Self::EditDistance { .. } => "edit_distance",
+        }
     }
+}
+
+/// Why an endpoint window failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EndRejection {
+    /// More than `MAX_END_ERRORS` edits even with free displacement up to
+    /// `max_end_offset`.
+    TooManyErrors,
+    /// Within the error allowance at `cost`, but a larger displacement (up to
+    /// `max_end_offset + MAX_END_ERRORS`) aligns at the strictly lower
+    /// `displaced_cost`: the endpoints differ.
+    Displaced { cost: u32, displaced_cost: u32 },
+}
+
+/// Check `a`'s ends against `b`'s, given `b`'s `end_windows`.
+pub(crate) fn check_ends(
+    a: &[u8],
+    b_start: &[u8],
+    b_end: &[u8],
+    params: &OntDedupParams,
+) -> Result<(), Rejection> {
+    let (a_start, a_end) = end_windows(a.len());
+    let fail = |at_end| move |reason| Rejection::Endpoint { at_end, reason };
+    check_end_window(&a[a_start], b_start, params).map_err(fail(false))?;
     // Align the 3' ends from the boundary inward too.
     let reversed = |s: &[u8]| -> SmallVec<[u8; 256]> { s.iter().rev().copied().collect() };
-    end_window_matches(&reversed(&a[a_end]), &reversed(b_end), params)
+    check_end_window(&reversed(&a[a_end]), &reversed(b_end), params).map_err(fail(true))
+}
+
+/// Whether `a`'s ends match `b`'s, given `b`'s `end_windows`.
+#[cfg(test)]
+pub(crate) fn ends_match(a: &[u8], b_start: &[u8], b_end: &[u8], params: &OntDedupParams) -> bool {
+    check_ends(a, b_start, b_end, params).is_ok()
 }
 
 #[cfg(test)]
@@ -322,13 +379,13 @@ pub(crate) fn whole_read_matches(a: &[u8], b: &[u8], budget: usize) -> bool {
 /// ambiguous: shifting along a repeat can change which alignment is
 /// cheapest, so such ends may be rejected despite matching, or accepted
 /// despite a displacement within the repeat.
-fn end_window_matches(a: &[u8], b: &[u8], params: &OntDedupParams) -> bool {
+fn check_end_window(a: &[u8], b: &[u8], params: &OntDedupParams) -> Result<(), EndRejection> {
     let (m, max_errors) = (params.max_end_offset, MAX_END_ERRORS);
     let Some(within) = anchored_end_cost(a, b, m, max_errors as u32) else {
-        return false;
+        return Err(EndRejection::TooManyErrors);
     };
     if within == 0 {
-        return true;
+        return Ok(());
     }
     // Look for a cheaper alignment with free displacement up to
     // m + max_errors: the range a within-budget alignment could have paid
@@ -336,7 +393,14 @@ fn end_window_matches(a: &[u8], b: &[u8], params: &OntDedupParams) -> bool {
     // tandem repeats they can find a cheaper alignment, which is part of the
     // documented ambiguity of low-complexity ends.)
     let wider = anchored_end_cost(a, b, m + max_errors, within).unwrap_or(within);
-    within <= wider
+    if within <= wider {
+        Ok(())
+    } else {
+        Err(EndRejection::Displaced {
+            cost: within,
+            displaced_cost: wider,
+        })
+    }
 }
 
 /// Banded edit distance between two end windows, read from the anchored

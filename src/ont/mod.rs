@@ -8,6 +8,8 @@
 
 mod compare;
 mod context;
+#[cfg(feature = "debug-log")]
+mod debug_log;
 mod leaders;
 mod seeds;
 

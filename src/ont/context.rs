@@ -8,8 +8,8 @@
 //! (by quality, then length) is tracked and resolved in `finalize()`.
 
 use super::compare::{
-    OntDedupParams, compatible_offset_range, end_windows, ends_match, lengths_compatible,
-    pair_budget, quality_summary, whole_read_cap,
+    OntDedupParams, Rejection, check_ends, compatible_offset_range, end_windows,
+    lengths_compatible, pair_budget, quality_summary, whole_read_cap,
 };
 use super::leaders::LeaderStore;
 use super::reverse_complement_into;
@@ -47,6 +47,9 @@ const TRIED_OPPOSITE: u8 = 32;
 
 #[derive(Debug, Clone)]
 struct Cluster {
+    /// Input position of the leader (the cluster's first read).
+    #[cfg_attr(not(feature = "debug-log"), allow(dead_code))]
+    leader_read_idx: u32,
     best_read_idx: u32,
     best_score: Score,
 }
@@ -90,9 +93,17 @@ struct LeaderScratch {
     full: Vec<u8>,
 }
 
+/// A read that matched a leader: their edit distance and the pair budget it
+/// fit within.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LeaderMatch {
+    distance: usize,
+    budget: usize,
+}
+
 /// Match a packed leader, unpacking its ends first and its full sequence
 /// only after the endpoint and budget checks pass. A successful match carries
-/// the exact edit distance.
+/// the exact edit distance; a failure says which stage rejected the pair.
 fn matches_leader(
     read: &[u8],
     errors: (f32, f32),
@@ -101,27 +112,28 @@ fn matches_leader(
     id: u32,
     scratch: &mut LeaderScratch,
     params: &OntDedupParams,
-) -> Option<usize> {
+) -> Result<LeaderMatch, Rejection> {
     let len = leaders.len(id);
     let cap = whole_read_cap(read.len(), len);
     if read.len().abs_diff(len) > cap {
-        return None;
+        return Err(Rejection::LengthCap { cap });
     }
     let (start, end) = end_windows(len);
     leaders.unpack_into(id, start, &mut scratch.start);
     leaders.unpack_into(id, end, &mut scratch.end);
-    if !ends_match(read, &scratch.start, &scratch.end, params) {
-        return None;
-    }
+    check_ends(read, &scratch.start, &scratch.end, params)?;
     // The same candidate may be tried in both orientations. Its summary and
     // cutoff are invariant, including rejection, so calculate the cutoff once.
-    let budget =
-        (*budget.get_or_init(|| pair_budget(read.len(), len, errors.0, errors.1, params)))?;
+    let budget = budget
+        .get_or_init(|| pair_budget(read.len(), len, errors.0, errors.1, params))
+        .ok_or(Rejection::NoBudget)?;
     if !lengths_compatible(read.len(), len, budget) {
-        return None;
+        return Err(Rejection::LengthBudget { budget });
     }
     leaders.unpack_into(id, 0..len, &mut scratch.full);
     editdistancek::edit_distance_bounded(read, &scratch.full, budget)
+        .map(|distance| LeaderMatch { distance, budget })
+        .ok_or(Rejection::EditDistance { budget })
 }
 
 /// The postings in an offset-sorted bucket whose offsets are compatible with
@@ -207,6 +219,9 @@ pub struct OntDedupContext {
     /// align.
     evidence: Evidence,
     candidates: Vec<u32>,
+
+    #[cfg(feature = "debug-log")]
+    debug_log: Option<super::debug_log::DebugLog>,
 }
 
 impl OntDedupContext {
@@ -235,7 +250,23 @@ impl OntDedupContext {
             leader_scratch: LeaderScratch::default(),
             evidence: Evidence::default(),
             candidates: Vec::new(),
+            #[cfg(feature = "debug-log")]
+            debug_log: None,
         }
+    }
+
+    /// Log every comparison, and every read that starts a cluster, to `out`
+    /// as TSV (format in `src/ont/debug_log.rs`). Call before processing
+    /// reads, and `finish_debug_log` when done.
+    #[cfg(feature = "debug-log")]
+    pub fn set_debug_log(&mut self, out: Box<dyn std::io::Write>) {
+        self.debug_log = Some(super::debug_log::DebugLog::new(out));
+    }
+
+    /// Flush and close the debug log, reporting the first write error.
+    #[cfg(feature = "debug-log")]
+    pub fn finish_debug_log(&mut self) -> std::io::Result<()> {
+        self.debug_log.take().map_or(Ok(()), |log| log.finish())
     }
 
     /// Process one read. `idx` must be the read's position in the input:
@@ -272,7 +303,21 @@ impl OntDedupContext {
         if seeds.start.is_empty() || seeds.end.is_empty() {
             self.stats.unseeded_reads += 1;
         }
-        let matched = self.find_matching_cluster(&read, errors, &seeds);
+        #[cfg(feature = "debug-log")]
+        let compared_before = self.stats.candidates_compared;
+        let matched = self.find_matching_cluster(read_idx, &read, errors, &seeds);
+        #[cfg(feature = "debug-log")]
+        if matched.is_none()
+            && let Some(log) = &mut self.debug_log
+        {
+            let compared = self.stats.candidates_compared - compared_before;
+            log.new_cluster(
+                read_idx,
+                read.len(),
+                compared,
+                (seeds.start.len(), seeds.end.len()),
+            );
+        }
 
         let cluster_id = match matched {
             Some(cluster_id) => {
@@ -286,6 +331,7 @@ impl OntDedupContext {
             None => {
                 let cluster_id = u32::try_from(self.clusters.len()).expect("too many clusters");
                 self.clusters.push(Cluster {
+                    leader_read_idx: read_idx,
                     best_read_idx: read_idx,
                     best_score: score,
                 });
@@ -327,12 +373,18 @@ impl OntDedupContext {
     /// the search stops at the first match. Seeds near the ends are the most
     /// precise, and in dense groups most reads match early, which avoids
     /// scanning the large buckets of inner seeds.
-    fn find_matching_cluster(&mut self, read: &[u8], errors: f32, seeds: &EndSeeds) -> Option<u32> {
+    fn find_matching_cluster(
+        &mut self,
+        read_idx: u32,
+        read: &[u8],
+        errors: f32,
+        seeds: &EndSeeds,
+    ) -> Option<u32> {
         self.evidence.start_read(self.clusters.len());
         let mut rc_ready = false;
         for window in 0..seeds.start.len().max(seeds.end.len()) {
             self.collect_evidence(seeds, window);
-            if let Some(cluster) = self.align_ready(read, errors, &mut rc_ready) {
+            if let Some(cluster) = self.align_ready(read_idx, read, errors, &mut rc_ready) {
                 return Some(cluster);
             }
         }
@@ -382,7 +434,14 @@ impl OntDedupContext {
     /// repeats, seeds from one end can match the other end's sequence and
     /// point the wrong way. Each orientation is tried at most once per
     /// leader.
-    fn align_ready(&mut self, read: &[u8], errors: f32, rc_ready: &mut bool) -> Option<u32> {
+    fn align_ready(
+        &mut self,
+        read_idx: u32,
+        read: &[u8],
+        errors: f32,
+        rc_ready: &mut bool,
+    ) -> Option<u32> {
+        let _ = read_idx; // used only by the debug log
         let params = &self.dedup_params;
         for &cluster in self.candidates.iter() {
             let budget = OnceCell::new();
@@ -414,7 +473,7 @@ impl OntDedupContext {
                     self.stats.assumed_rate_comparisons += 1;
                 }
                 let scratch = &mut self.leader_scratch;
-                if matches_leader(
+                let outcome = matches_leader(
                     oriented,
                     (errors, leader_errors),
                     &budget,
@@ -422,9 +481,18 @@ impl OntDedupContext {
                     cluster,
                     scratch,
                     params,
-                )
-                .is_some()
-                {
+                );
+                #[cfg(feature = "debug-log")]
+                if let Some(log) = &mut self.debug_log {
+                    log.comparison(
+                        read_idx,
+                        self.clusters[cluster as usize].leader_read_idx,
+                        reverse,
+                        (read.len(), self.leaders.len(cluster)),
+                        &outcome.map(|m| (m.distance, m.budget)),
+                    );
+                }
+                if outcome.is_ok() {
                     return Some(cluster);
                 }
             }
@@ -512,15 +580,20 @@ mod tests {
             for pos in 200..240 {
                 substitute(&mut divergent, pos);
             }
+            // None means a match; otherwise the stage that rejects the pair.
             let reads = [
-                (leader.clone(), true),
-                (Vec::new(), false),
-                (leader[2..].to_vec(), true),
-                (inserted, true),
-                (leader[3..].to_vec(), false), // endpoint displacement
-                (leader[..500].to_vec(), false), // length exceeds cap
-                ([&leader[..200], &leader[220..]].concat(), false), // pair length budget
-                (divergent, false),            // whole-read distance exceeds pair budget
+                (leader.clone(), None),
+                (Vec::new(), Some("length_cap")),
+                (leader[2..].to_vec(), None),
+                (inserted, None),
+                (leader[3..].to_vec(), Some("start_displaced")),
+                (leader[..597].to_vec(), Some("end_displaced")),
+                (leader[..500].to_vec(), Some("length_cap")),
+                (
+                    [&leader[..200], &leader[220..]].concat(),
+                    Some("length_budget"),
+                ),
+                (divergent, Some("edit_distance")),
             ];
             let mut leaders = LeaderStore::default();
             let id = leaders.push(&leader);
@@ -551,7 +624,8 @@ mod tests {
                             &mut scratch,
                             &params,
                         )
-                        .is_some();
+                        .err()
+                        .map(|r| r.stage());
                         assert_eq!(
                             production,
                             expected,
@@ -566,7 +640,7 @@ mod tests {
         let seq = random_seq(50, &mut rng);
         let mut leaders = LeaderStore::default();
         let id = leaders.push(&seq);
-        assert!(
+        assert_eq!(
             matches_leader(
                 &seq,
                 (-1.0, -1.0),
@@ -575,8 +649,8 @@ mod tests {
                 id,
                 &mut LeaderScratch::default(),
                 &params,
-            )
-            .is_none()
+            ),
+            Err(Rejection::NoBudget)
         );
     }
 

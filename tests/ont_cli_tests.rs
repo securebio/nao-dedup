@@ -545,3 +545,60 @@ fn tsv_column_flags_require_tsv() {
         .failure();
     assert!(stderr_of(&result).contains("--tsv"));
 }
+
+#[cfg(feature = "debug-log")]
+#[test]
+fn debug_log_explains_each_comparison() {
+    let mut rng = StdRng::seed_from_u64(40);
+    let (a, b) = (random_seq(1500, &mut rng), random_seq(1200, &mut rng));
+    let input = fastq(&[
+        ("r0", &a, '5'),
+        ("r1", &a[3..], '5'), // start displaced by 3 > max_end_offset
+        ("r2", &a, '5'),
+        ("r3", &b, '5'),
+    ]);
+    let (_, dir) = run_on(&input, &["--debug-log", "debug.tsv"]);
+    let log = fs::read_to_string(dir.path().join("debug.tsv")).unwrap();
+    let lines: Vec<Vec<&str>> = log.lines().map(|l| l.split('\t').collect()).collect();
+    assert_eq!(
+        lines[0],
+        [
+            "read_idx",
+            "leader_idx",
+            "strand",
+            "read_len",
+            "leader_len",
+            "result",
+            "detail"
+        ]
+    );
+    let events: Vec<_> = lines[1..]
+        .iter()
+        .map(|l| (l[0], l[1], l[2], l[5]))
+        .collect();
+    assert_eq!(events[0], ("0", "NA", "NA", "new_cluster"));
+    assert_eq!(events[1], ("1", "0", "same", "start_displaced"));
+    assert_eq!(lines[2][6], "cost=1;displaced_cost=0");
+    // r1 starts its own cluster after its comparisons; r2 matches r0 exactly.
+    let r1_new = lines
+        .iter()
+        .find(|l| l[0] == "1" && l[5] == "new_cluster")
+        .unwrap();
+    assert!(r1_new[6].starts_with("candidates="), "{r1_new:?}");
+    let r2: Vec<_> = lines.iter().filter(|l| l[0] == "2").collect();
+    assert_eq!(r2.len(), 1);
+    assert_eq!((r2[0][1], r2[0][5]), ("0", "match"));
+    assert!(r2[0][6].starts_with("distance=0;budget="), "{:?}", r2[0]);
+    let r3 = lines.iter().find(|l| l[0] == "3").unwrap();
+    assert_eq!(
+        (r3[5], r3[6]),
+        ("new_cluster", "candidates=0;start_seeds=8;end_seeds=8")
+    );
+}
+
+#[cfg(not(feature = "debug-log"))]
+#[test]
+fn debug_log_needs_the_debug_log_feature() {
+    let (result, _dir) = run_on("", &["--debug-log", "debug.tsv"]);
+    assert!(stderr_of(&result.failure()).contains("--debug-log"));
+}
