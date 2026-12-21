@@ -108,7 +108,11 @@ Each candidate passes these stages, cheapest first:
    Sequencing indels change length, so duplicates' lengths can differ by more
    than the `2 × max_end_offset` that endpoint displacement allows. Every
    base of length difference costs an edit, though, so the edit budget bounds
-   it.
+   it. The 12% cap is a loose backstop: for reads at Q15 or better the pair
+   budget stays below about 6.5%, and the cap binds only near Q12 and below,
+   where predicted noise alone (about 12% for two Q13 reads) leaves sequence
+   unable to separate duplicates from other molecules. The rationale is at
+   `MAX_ERROR_FRAC` in `src/ont/compare.rs`.
 2. At each end, align up to 32 bases inward from the boundary, with the outer
    boundary anchored and the inner one free. Up to `max_end_offset` bases of
    displacement are free and at most 3 edits are allowed. Reject if allowing
