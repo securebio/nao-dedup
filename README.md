@@ -129,6 +129,16 @@ cargo build --release --bin dedup_ont_fastq
   `mark_duplicates_similarity` tool: `sim_dup_exemplar` (the exemplar's ID)
   and `sim_dup_group_size` (the group's read count on the exemplar's row,
   `NA` on other rows).
+- **`--stats PATH`** writes one TSV row per read describing its cluster and
+  how similar it is to the cluster's leader (the read it was compared with)
+  and exemplar (the read kept): `read_idx`, `read_id`, `read_len`,
+  `mean_quality`, `cluster_size`, `leader_idx`, `exemplar_idx`, then for the
+  leader `strand_to_leader`, `distance_to_leader` (edit distance),
+  `budget_to_leader` (the pair budget it fit, `NA` for leaders) and
+  `identity_to_leader`, and for the exemplar `strand_to_exemplar`,
+  `distance_to_exemplar` and `identity_to_exemplar`. Identity is
+  `1 - distance / longer length`. A summary of identities is printed to
+  stderr. Like OUTPUT, this rereads INPUT, so INPUT must be a regular file.
 - **`--protect-divergence`** sets the strain divergence against which to
   protect (default 0.015, or 1.5%). Each pair gets a cutoff based on expected
   sequencing noise and this divergence. Short or noisy reads can remain
@@ -255,6 +265,8 @@ this library with file I/O.
 
 From Rust, use `nao_dedup::ont::OntDedupContext`: feed sequence/quality slices
 with `process_read_by_index`, then `finalize` and query `get_exemplar_index`.
+Call `record_matches` before processing to query `read_match`: the leader
+each read matched, their edit distance, the pair budget and the strand.
 The matching parameters are `max_end_offset`, `protect_divergence`,
 `assumed_error_rate` and `rc_tolerant`, with the same defaults as the CLI.
 Quality calibration (1.2), per-base quality error floor (0.002), pair-distance

@@ -602,3 +602,89 @@ fn debug_log_needs_the_debug_log_feature() {
     let (result, _dir) = run_on("", &["--debug-log", "debug.tsv"]);
     assert!(stderr_of(&result.failure()).contains("--debug-log"));
 }
+
+fn substituted(seq: &str, positions: &[usize]) -> String {
+    let mut bytes = seq.as_bytes().to_vec();
+    for &p in positions {
+        bytes[p] = if bytes[p] == b'A' { b'C' } else { b'A' };
+    }
+    String::from_utf8(bytes).unwrap()
+}
+
+#[test]
+fn stats_report_similarity_to_leader_and_exemplar() {
+    let mut rng = StdRng::seed_from_u64(50);
+    let (a, b) = (random_seq(1500, &mut rng), random_seq(1200, &mut rng));
+    let input = fastq(&[
+        ("r0 desc", &a, '5'),                                       // leader
+        ("r1", &substituted(&a, &[500, 600]), '5'),                 // 2 edits from r0
+        ("r2", &reverse_complement(&substituted(&a, &[900])), '?'), // exemplar
+        ("r3", &b, '5'),
+    ]);
+    let (result, dir) = run_on(&input, &["--stats", "stats.tsv.gz"]);
+    let stderr = stderr_of(&result);
+    assert!(stderr.contains("Identity to leader (2 reads)"), "{stderr}");
+    assert!(
+        stderr.contains("Identity to exemplar (2 reads)"),
+        "{stderr}"
+    );
+    let stats = read_maybe_gz(&dir.path().join("stats.tsv.gz"));
+    let rows: Vec<Vec<&str>> = stats.lines().map(|l| l.split('\t').collect()).collect();
+    assert_eq!(
+        rows[0],
+        [
+            "read_idx",
+            "read_id",
+            "read_len",
+            "mean_quality",
+            "cluster_size",
+            "leader_idx",
+            "exemplar_idx",
+            "strand_to_leader",
+            "distance_to_leader",
+            "budget_to_leader",
+            "identity_to_leader",
+            "strand_to_exemplar",
+            "distance_to_exemplar",
+            "identity_to_exemplar",
+        ]
+    );
+    let row = |i: usize| {
+        let r = &rows[i + 1];
+        // Skip the budget, which depends on the quality model.
+        [&r[..9], &r[10..]].concat()
+    };
+    let expected: [&[&str]; 4] = [
+        &[
+            "0", "r0", "1500", "20.00", "3", "0", "2", "same", "0", "1.0000", "opposite", "1",
+            "0.9993",
+        ],
+        &[
+            "1", "r1", "1500", "20.00", "3", "0", "2", "same", "2", "0.9987", "opposite", "3",
+            "0.9980",
+        ],
+        &[
+            "2", "r2", "1500", "30.00", "3", "0", "2", "opposite", "1", "0.9993", "same", "0",
+            "1.0000",
+        ],
+        &[
+            "3", "r3", "1200", "20.00", "1", "3", "3", "same", "0", "1.0000", "same", "0", "1.0000",
+        ],
+    ];
+    for (i, want) in expected.iter().enumerate() {
+        assert_eq!(row(i), *want, "row {i}");
+    }
+    assert_eq!(rows[1][9], "NA"); // leaders have no budget
+    assert_ne!(rows[2][9], "NA");
+}
+
+#[test]
+fn stats_alone_need_a_regular_file() {
+    let mut cmd = Command::cargo_bin("dedup_ont_fastq").unwrap();
+    let result = cmd
+        .args(["-", "--stats", "stats.tsv"])
+        .write_stdin("")
+        .assert()
+        .failure();
+    assert!(stderr_of(&result).contains("stdin requires"));
+}

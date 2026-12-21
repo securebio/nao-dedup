@@ -691,3 +691,45 @@ fn default_params_preserve_rare_strains_in_dense_mixed_clusters() {
         );
     }
 }
+
+#[test]
+fn recorded_matches_describe_how_each_read_joined() {
+    let mut rng = StdRng::seed_from_u64(60);
+    let a = random_seq(1500, &mut rng);
+    let mut a_sub = a.clone();
+    a_sub[700] = if a[700] == b'A' { b'C' } else { b'A' };
+    let reads = [
+        a.clone(),
+        a_sub.clone(),
+        reverse_complement(&a),
+        random_seq(1200, &mut rng),
+    ];
+    let mut ctx = OntDedupContext::new(OntDedupParams::default(), OntMinimizerParams::default());
+    ctx.record_matches();
+    for (i, read) in reads.iter().enumerate() {
+        ctx.process_read_by_index(i, read, &qual(read.len(), 20));
+    }
+    ctx.finalize();
+    let joined = |leader_idx, distance, reverse| {
+        Some(nao_dedup::ont::OntReadMatch {
+            leader_idx,
+            distance,
+            budget: 35,
+            leader_len: 1500,
+            reverse,
+        })
+    };
+    assert_eq!(ctx.read_match(0), None); // a leader
+    assert_eq!(ctx.read_match(1), joined(0, 1, false));
+    assert_eq!(ctx.read_match(2), joined(0, 0, true));
+    assert_eq!(ctx.read_match(3), None);
+    assert_eq!(ctx.read_match(4), None); // never processed
+}
+
+#[test]
+#[should_panic(expected = "requires record_matches")]
+fn read_match_requires_recording() {
+    let mut ctx = OntDedupContext::new(OntDedupParams::default(), OntMinimizerParams::default());
+    ctx.finalize();
+    ctx.read_match(0);
+}

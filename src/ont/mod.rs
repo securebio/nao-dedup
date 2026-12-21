@@ -14,7 +14,7 @@ mod leaders;
 mod seeds;
 
 pub use compare::{OntDedupParams, validate_quality};
-pub use context::{OntDedupContext, OntDedupStats};
+pub use context::{OntDedupContext, OntDedupStats, OntReadMatch};
 pub use seeds::OntMinimizerParams;
 
 /// Reverse complement of an ACGT sequence; other bytes (e.g. N) are kept.

@@ -158,7 +158,10 @@ are written after finalization in input order. Writing OUTPUT rereads INPUT
 (twice for TSV, which first collects exemplar IDs), so it must be a regular
 file; streams such as stdin require `--assignments` without OUTPUT. TSV
 output keeps every row and appends `sim_dup_exemplar` and
-`sim_dup_group_size`, matching the short-read similarity tool. Builds with
+`sim_dup_group_size`, matching the short-read similarity tool. `--stats`
+writes each read's edit distance and identity to its leader (recorded during
+clustering) and to its exemplar (computed in a later pass, bounded by the sum
+of both reads' distances to the leader). Builds with
 the `debug-log` Cargo feature add `--debug-log`, which records the stage that
 rejected each comparison (see the README); without the feature the logging
 code is compiled out.

@@ -5,11 +5,13 @@
 
 mod input;
 mod output;
+mod stats;
 
 use clap::Parser;
 use input::{TsvColumns, invalid, open_input, with_path};
 use nao_dedup::ont::{OntDedupContext, OntDedupParams, OntMinimizerParams};
 use output::Output;
+use stats::StatsWriter;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -50,6 +52,12 @@ struct Cli {
     /// TSV column holding the Phred+33 quality string (may be empty)
     #[arg(long, default_value = "query_qual", requires = "tsv")]
     qual_column: String,
+
+    /// Write per-read statistics as TSV (gzip if it ends in .gz): each read's
+    /// cluster, leader and exemplar, and its edit distance and identity to
+    /// both. Requires a regular file INPUT
+    #[arg(long, value_name = "PATH")]
+    stats: Option<PathBuf>,
 
     /// Endpoint displacement (bases) allowed at each end (at most 32)
     #[arg(long, default_value_t = OntDedupParams::default().max_end_offset)]
@@ -121,6 +129,7 @@ fn check_distinct_paths(cli: &Cli) -> io::Result<()> {
     let mut paths = vec![input];
     paths.extend(cli.output.as_deref());
     paths.extend(cli.assignments.as_deref());
+    paths.extend(cli.stats.as_deref());
     #[cfg(feature = "debug-log")]
     paths.extend(cli.debug_log.as_deref());
     let ids = paths
@@ -157,26 +166,27 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     };
     dedup_params.validate()?;
     let minimizer_params = OntMinimizerParams::default();
-    if cli.input == Path::new("-") && (cli.output.is_some() || cli.assignments.is_none()) {
-        return Err("stdin requires --assignments without OUTPUT".into());
+    let rereads = cli.output.is_some() || cli.stats.is_some();
+    if cli.input == Path::new("-") && (rereads || cli.assignments.is_none()) {
+        return Err("stdin requires --assignments without OUTPUT or --stats".into());
     }
-    if cli.output.is_none() && cli.assignments.is_none() {
-        return Err("provide OUTPUT or --assignments".into());
+    if !rereads && cli.assignments.is_none() {
+        return Err("provide OUTPUT, --assignments or --stats".into());
     }
     // `-` means stdin only; write outputs to a path such as /dev/stdout.
     #[cfg(feature = "debug-log")]
-    let outputs = [&cli.output, &cli.assignments, &cli.debug_log];
+    let outputs = [&cli.output, &cli.assignments, &cli.stats, &cli.debug_log];
     #[cfg(not(feature = "debug-log"))]
-    let outputs = [&cli.output, &cli.assignments];
+    let outputs = [&cli.output, &cli.assignments, &cli.stats];
     if outputs.iter().any(|p| p.as_deref() == Some(Path::new("-"))) {
         return Err("outputs need a path; use /dev/stdout instead of -".into());
     }
-    if cli.output.is_some()
+    if rereads
         && !std::fs::metadata(&cli.input)
             .map_err(|e| with_path(e, &cli.input))?
             .is_file()
     {
-        return Err(format!("{}: OUTPUT requires a regular file input; use --assignments without OUTPUT for streams", cli.input.display()).into());
+        return Err(format!("{}: OUTPUT and --stats require a regular file input; use --assignments alone for streams", cli.input.display()).into());
     }
     check_distinct_paths(&cli)?;
     let tsv = cli.tsv_columns();
@@ -184,6 +194,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
     eprintln!("Pass 1: Building deduplication index...");
     let mut ctx = OntDedupContext::new(dedup_params, minimizer_params);
+    if cli.stats.is_some() {
+        ctx.record_matches();
+    }
     #[cfg(feature = "debug-log")]
     if let Some(path) = &cli.debug_log {
         let file = File::create(path).map_err(|e| with_path(e, path))?;
@@ -238,44 +251,64 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         write().map_err(|e| with_path(e, path))?;
     }
 
-    let Some(output_path) = &cli.output else {
+    if cli.output.is_none() && cli.stats.is_none() {
         eprintln!("Done!");
         return Ok(());
-    };
-    // TSV rows name their exemplar by ID, so collect exemplar IDs first.
-    let exemplar_ids = match &tsv {
-        Some(_) => {
-            eprintln!("Collecting exemplar IDs...");
-            exemplar_ids(&cli, &ctx, total)?
-        }
-        None => HashMap::new(),
-    };
+    }
     let mut group_sizes = vec![0u32; total];
     for idx in 0..total {
         group_sizes[ctx.get_exemplar_index(idx)] += 1;
     }
+    // TSV rows name their exemplar by ID, and stats compare reads with their
+    // exemplar's sequence, so collect those first.
+    let need_ids = tsv.is_some() && cli.output.is_some();
+    let exemplars = if need_ids || cli.stats.is_some() {
+        eprintln!("Collecting exemplars...");
+        collect_exemplars(&cli, &ctx, &group_sizes, need_ids)?
+    } else {
+        HashMap::new()
+    };
 
     eprintln!("Pass 2: Writing output...");
     let mut reader = open_input(&cli.input, tsv.as_ref())?;
     reader.check_quality = false;
-    let mut output = Output::create(output_path).map_err(|e| with_path(e, output_path))?;
-    let writer = output.writer();
-    if let Some(header) = reader.tsv_header() {
+    let mut output = match &cli.output {
+        Some(path) => Some(Output::create(path).map_err(|e| with_path(e, path))?),
+        None => None,
+    };
+    let mut stats_output = match &cli.stats {
+        Some(path) => Some(Output::create(path).map_err(|e| with_path(e, path))?),
+        None => None,
+    };
+    let output_err = |e| with_path(e, cli.output.as_deref().unwrap_or(Path::new("")));
+    let stats_err = |e| with_path(e, cli.stats.as_deref().unwrap_or(Path::new("")));
+    if let (Some(output), Some(header)) = (&mut output, reader.tsv_header()) {
+        let writer = output.writer();
         writer
             .write_all(header)
             .and_then(|()| writer.write_all(b"\tsim_dup_exemplar\tsim_dup_group_size\n"))
-            .map_err(|e| with_path(e, output_path))?;
+            .map_err(output_err)?;
     }
+    if let Some(out) = &mut stats_output {
+        writeln!(out.writer(), "{}", stats::HEADER).map_err(stats_err)?;
+    }
+    let mut stats_writer = StatsWriter::new(&ctx, &group_sizes);
     let (mut idx, mut written) = (0, 0);
     let mut extra = Vec::new();
     while reader.next_record().map_err(|e| with_path(e, &cli.input))? {
-        let exemplar = (idx < total).then(|| ctx.get_exemplar_index(idx));
-        let is_exemplar = exemplar == Some(idx);
-        if tsv.is_some() || is_exemplar {
+        if idx >= total {
+            idx += 1;
+            continue;
+        }
+        let exemplar = ctx.get_exemplar_index(idx);
+        let is_exemplar = exemplar == idx;
+        if let Some(output) = &mut output
+            && (tsv.is_some() || is_exemplar)
+        {
             extra.clear();
-            if let Some(exemplar) = exemplar.filter(|_| tsv.is_some()) {
+            if tsv.is_some() {
                 extra.push(b'\t');
-                extra.extend_from_slice(&exemplar_ids[&exemplar]);
+                extra.extend_from_slice(&exemplars[&exemplar].id);
                 if is_exemplar {
                     write!(extra, "\t{}", group_sizes[idx])?;
                 } else {
@@ -283,38 +316,79 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             reader
-                .write_record(writer, &extra)
-                .map_err(|e| with_path(e, output_path))?;
+                .write_record(output.writer(), &extra)
+                .map_err(output_err)?;
             written += 1;
+        }
+        if let Some(out) = &mut stats_output {
+            let exemplar_seq = exemplars.get(&exemplar).and_then(|e| e.seq.as_deref());
+            stats_writer
+                .write_row(
+                    out.writer(),
+                    idx,
+                    reader.id(),
+                    reader.seq(),
+                    reader.qual(),
+                    exemplar_seq,
+                )
+                .map_err(stats_err)?;
         }
         idx += 1;
     }
     if idx != n_reads {
         return Err(format!("input changed between passes ({n_reads} then {idx} reads)").into());
     }
-    output.finish().map_err(|e| with_path(e, output_path))?;
-    if tsv.is_some() {
-        eprintln!("  Wrote {written} rows");
-    } else {
-        eprintln!("  Wrote {written} exemplar reads");
+    if let Some(output) = output {
+        output.finish().map_err(output_err)?;
+        if tsv.is_some() {
+            eprintln!("  Wrote {written} rows");
+        } else {
+            eprintln!("  Wrote {written} exemplar reads");
+        }
+    }
+    if let Some(out) = stats_output {
+        out.finish().map_err(stats_err)?;
+        stats_writer.report();
     }
     eprintln!("Done!");
     Ok(())
 }
 
-/// Reread the input to find the ID of each exemplar read.
-fn exemplar_ids(
+/// What later passes need to know about an exemplar read.
+#[derive(Default)]
+struct Exemplar {
+    /// Read ID, if requested.
+    id: Vec<u8>,
+    /// Normalized sequence, for exemplars of clusters with other members
+    /// when writing stats.
+    seq: Option<Vec<u8>>,
+}
+
+/// Reread the input to collect exemplar IDs (if `ids`) and, for stats, the
+/// sequences of exemplars of clusters with more than one read.
+fn collect_exemplars(
     cli: &Cli,
     ctx: &OntDedupContext,
-    total: usize,
-) -> io::Result<HashMap<usize, Vec<u8>>> {
+    group_sizes: &[u32],
+    ids: bool,
+) -> io::Result<HashMap<usize, Exemplar>> {
+    let total = group_sizes.len();
     let mut reader = open_input(&cli.input, cli.tsv_columns().as_ref())?;
     reader.check_quality = false;
-    let mut ids = HashMap::new();
+    let mut exemplars = HashMap::new();
     let mut idx = 0;
     while idx < total && reader.next_record().map_err(|e| with_path(e, &cli.input))? {
         if ctx.get_exemplar_index(idx) == idx {
-            ids.insert(idx, reader.id().to_vec());
+            let seq = (cli.stats.is_some() && group_sizes[idx] > 1)
+                .then(|| stats::normalize(reader.seq()));
+            if ids || seq.is_some() {
+                let id = if ids {
+                    reader.id().to_vec()
+                } else {
+                    Vec::new()
+                };
+                exemplars.insert(idx, Exemplar { id, seq });
+            }
         }
         idx += 1;
     }
@@ -323,5 +397,5 @@ fn exemplar_ids(
             "input changed between passes ({total} then {idx} reads)"
         )));
     }
-    Ok(ids)
+    Ok(exemplars)
 }

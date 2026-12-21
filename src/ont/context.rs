@@ -48,7 +48,6 @@ const TRIED_OPPOSITE: u8 = 32;
 #[derive(Debug, Clone)]
 struct Cluster {
     /// Input position of the leader (the cluster's first read).
-    #[cfg_attr(not(feature = "debug-log"), allow(dead_code))]
     leader_read_idx: u32,
     best_read_idx: u32,
     best_score: Score,
@@ -185,6 +184,32 @@ pub struct OntDedupStats {
     pub candidates_compared: usize,
 }
 
+/// How a read joined an existing cluster: the comparison with the cluster's
+/// leader that accepted it. Recorded only after `record_matches`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OntReadMatch {
+    /// Input position of the leader the read matched.
+    pub leader_idx: usize,
+    /// Edit distance between the read and the leader.
+    pub distance: usize,
+    /// Pair budget the distance had to fit within.
+    pub budget: usize,
+    /// Length of the leader.
+    pub leader_len: usize,
+    /// Whether the read matched the leader's reverse complement.
+    pub reverse: bool,
+}
+
+/// `OntReadMatch`, stored compactly.
+#[derive(Debug, Clone, Copy)]
+struct StoredMatch {
+    leader_idx: u32,
+    distance: u32,
+    budget: u32,
+    leader_len: u32,
+    reverse: bool,
+}
+
 /// Streaming deduplicator for single-end ONT reads; see the module docs and
 /// `docs/ont-design.md`. Feed reads with `process_read_by_index`, call
 /// `finalize`, then query exemplars.
@@ -209,6 +234,9 @@ pub struct OntDedupContext {
 
     stats: OntDedupStats,
     finalized: bool,
+    /// Per-read match details, indexed by read index, when enabled by
+    /// `record_matches`. None for leaders.
+    matches: Option<Vec<Option<StoredMatch>>>,
 
     // Per-read scratch space, kept to avoid reallocating.
     hash_scratch: Vec<u64>,
@@ -244,6 +272,7 @@ impl OntDedupContext {
             results: Vec::new(),
             stats: OntDedupStats::default(),
             finalized: false,
+            matches: None,
             hash_scratch: Vec::new(),
             read_scratch: Vec::new(),
             rc_scratch: Vec::new(),
@@ -253,6 +282,17 @@ impl OntDedupContext {
             #[cfg(feature = "debug-log")]
             debug_log: None,
         }
+    }
+
+    /// Record, for each read that joins an existing cluster, the leader it
+    /// matched and their edit distance (see `read_match`). Call before
+    /// processing reads. Costs 20 bytes per read.
+    pub fn record_matches(&mut self) {
+        assert!(
+            self.results.is_empty(),
+            "record_matches must be called before processing reads"
+        );
+        self.matches = Some(Vec::new());
     }
 
     /// Log every comparison, and every read that starts a cluster, to `out`
@@ -306,6 +346,19 @@ impl OntDedupContext {
         #[cfg(feature = "debug-log")]
         let compared_before = self.stats.candidates_compared;
         let matched = self.find_matching_cluster(read_idx, &read, errors, &seeds);
+        if let Some(matches) = &mut self.matches {
+            if matches.len() <= idx {
+                matches.resize(idx + 1, None);
+            }
+            let narrow = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+            matches[idx] = matched.map(|(cluster, m, reverse)| StoredMatch {
+                leader_idx: self.clusters[cluster as usize].leader_read_idx,
+                distance: narrow(m.distance),
+                budget: narrow(m.budget),
+                leader_len: narrow(self.leaders.len(cluster)),
+                reverse,
+            });
+        }
         #[cfg(feature = "debug-log")]
         if matched.is_none()
             && let Some(log) = &mut self.debug_log
@@ -319,7 +372,7 @@ impl OntDedupContext {
             );
         }
 
-        let cluster_id = match matched {
+        let cluster_id = match matched.map(|(cluster, ..)| cluster) {
             Some(cluster_id) => {
                 let cluster = &mut self.clusters[cluster_id as usize];
                 if score > cluster.best_score {
@@ -364,7 +417,8 @@ impl OntDedupContext {
         cluster_id
     }
 
-    /// First leader that `read` duplicates in an allowed orientation.
+    /// First leader that `read` duplicates in an allowed orientation, with
+    /// the match and whether it was against the leader's reverse complement.
     ///
     /// Seeds are consulted from the read ends inward, one window per end at
     /// a time. Each leader posting with a compatible offset adds evidence
@@ -379,13 +433,13 @@ impl OntDedupContext {
         read: &[u8],
         errors: f32,
         seeds: &EndSeeds,
-    ) -> Option<u32> {
+    ) -> Option<(u32, LeaderMatch, bool)> {
         self.evidence.start_read(self.clusters.len());
         let mut rc_ready = false;
         for window in 0..seeds.start.len().max(seeds.end.len()) {
             self.collect_evidence(seeds, window);
-            if let Some(cluster) = self.align_ready(read_idx, read, errors, &mut rc_ready) {
-                return Some(cluster);
+            if let Some(found) = self.align_ready(read_idx, read, errors, &mut rc_ready) {
+                return Some(found);
             }
         }
         None
@@ -440,7 +494,7 @@ impl OntDedupContext {
         read: &[u8],
         errors: f32,
         rc_ready: &mut bool,
-    ) -> Option<u32> {
+    ) -> Option<(u32, LeaderMatch, bool)> {
         let _ = read_idx; // used only by the debug log
         let params = &self.dedup_params;
         for &cluster in self.candidates.iter() {
@@ -492,8 +546,8 @@ impl OntDedupContext {
                         &outcome.map(|m| (m.distance, m.budget)),
                     );
                 }
-                if outcome.is_ok() {
-                    return Some(cluster);
+                if let Ok(found) = outcome {
+                    return Some((cluster, found, reverse));
                 }
             }
         }
@@ -554,6 +608,23 @@ impl OntDedupContext {
             "get_exemplar_index must be called after finalize()"
         );
         self.results[read_idx] as usize
+    }
+
+    /// How a read joined its cluster, or None if it is a leader (or was not
+    /// processed). Requires `record_matches`.
+    pub fn read_match(&self, read_idx: usize) -> Option<OntReadMatch> {
+        let matches = self
+            .matches
+            .as_ref()
+            .expect("read_match requires record_matches()");
+        let m = matches.get(read_idx).copied().flatten()?;
+        Some(OntReadMatch {
+            leader_idx: m.leader_idx as usize,
+            distance: m.distance as usize,
+            budget: m.budget as usize,
+            leader_len: m.leader_len as usize,
+            reverse: m.reverse,
+        })
     }
 }
 
