@@ -113,11 +113,11 @@ fn matches_leader(
     params: &OntDedupParams,
 ) -> Result<LeaderMatch, Rejection> {
     let len = leaders.len(id);
-    let cap = whole_read_cap(read.len(), len);
+    let cap = whole_read_cap(read.len(), len, params);
     if read.len().abs_diff(len) > cap {
         return Err(Rejection::LengthCap { cap });
     }
-    let (start, end) = end_windows(len);
+    let (start, end) = end_windows(len, params);
     leaders.unpack_into(id, start, &mut scratch.start);
     leaders.unpack_into(id, end, &mut scratch.end);
     check_ends(read, &scratch.start, &scratch.end, params)?;

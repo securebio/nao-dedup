@@ -59,7 +59,7 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     stats: Option<PathBuf>,
 
-    /// Endpoint displacement (bases) allowed at each end (at most 32)
+    /// Endpoint displacement (bases) allowed at each end (at most --end-window-len)
     #[arg(long, default_value_t = OntDedupParams::default().max_end_offset)]
     max_end_offset: usize,
 
@@ -73,6 +73,50 @@ struct Cli {
     /// Only match reads in the same orientation (for directional libraries)
     #[arg(long)]
     no_rc: bool,
+
+    /// Bases inward from each read end aligned by the endpoint check
+    #[arg(long, help_heading = "Tuning", default_value_t = OntDedupParams::default().end_window_len)]
+    end_window_len: usize,
+
+    /// Edits allowed within each endpoint window
+    #[arg(long, help_heading = "Tuning", default_value_t = OntDedupParams::default().max_end_errors)]
+    max_end_errors: usize,
+
+    /// Cap on whole-read edit distance, as a fraction of the longer read
+    #[arg(long, help_heading = "Tuning", default_value_t = OntDedupParams::default().max_error_frac)]
+    max_error_frac: f64,
+
+    /// Multiplier on quality-predicted expected errors
+    #[arg(long, help_heading = "Tuning", default_value_t = OntDedupParams::default().quality_calibration)]
+    quality_calibration: f64,
+
+    /// Additive errors per base for reads with usable qualities
+    #[arg(long, help_heading = "Tuning", default_value_t = OntDedupParams::default().quality_error_floor)]
+    quality_error_floor: f64,
+
+    /// Relative uncertainty in predicted pair noise (pair budget dispersion)
+    #[arg(long, help_heading = "Tuning", default_value_t = OntDedupParams::default().pair_distance_cv)]
+    pair_distance_cv: f64,
+
+    /// Lower-tail probability that defines the pair budget
+    #[arg(long, help_heading = "Tuning", default_value_t = OntDedupParams::default().pair_tail_probability)]
+    pair_tail_probability: f64,
+
+    /// Seed offset drift allowed per base of distance from the read end
+    #[arg(long, help_heading = "Tuning", default_value_t = OntDedupParams::default().seed_drift_frac)]
+    seed_drift_frac: f64,
+
+    /// Seed k-mer length
+    #[arg(long, help_heading = "Tuning", default_value_t = OntMinimizerParams::default().kmer_len)]
+    kmer_len: usize,
+
+    /// Length of each seed window
+    #[arg(long, help_heading = "Tuning", default_value_t = OntMinimizerParams::default().window_len)]
+    window_len: usize,
+
+    /// Seed windows at each read end
+    #[arg(long, help_heading = "Tuning", default_value_t = OntMinimizerParams::default().num_windows)]
+    num_windows: usize,
 
     /// Write a TSV line for every comparison, with the stage that rejected
     /// it, and for every read that starts a cluster (debug-log builds only)
@@ -163,9 +207,17 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         protect_divergence: cli.protect_divergence,
         assumed_error_rate: cli.assumed_error_rate,
         rc_tolerant: !cli.no_rc,
+        end_window_len: cli.end_window_len,
+        max_end_errors: cli.max_end_errors,
+        max_error_frac: cli.max_error_frac,
+        quality_calibration: cli.quality_calibration,
+        quality_error_floor: cli.quality_error_floor,
+        pair_distance_cv: cli.pair_distance_cv,
+        pair_tail_probability: cli.pair_tail_probability,
+        seed_drift_frac: cli.seed_drift_frac,
     };
     dedup_params.validate()?;
-    let minimizer_params = OntMinimizerParams::default();
+    let minimizer_params = OntMinimizerParams::new(cli.kmer_len, cli.window_len, cli.num_windows)?;
     let rereads = cli.output.is_some() || cli.stats.is_some();
     if cli.input == Path::new("-") && (rereads || cli.assignments.is_none()) {
         return Err("stdin requires --assignments without OUTPUT or --stats".into());

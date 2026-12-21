@@ -185,6 +185,17 @@ fn cli_exposes_user_decisions() {
         "--no-rc",
         "--max-end-offset",
         "--assumed-error-rate",
+        "--end-window-len",
+        "--max-end-errors",
+        "--max-error-frac",
+        "--quality-calibration",
+        "--quality-error-floor",
+        "--pair-distance-cv",
+        "--pair-tail-probability",
+        "--seed-drift-frac",
+        "--kmer-len",
+        "--window-len",
+        "--num-windows",
     ] {
         assert!(text.contains(flag), "{text}");
     }
@@ -356,6 +367,17 @@ fn validates_statistical_parameters_and_phred_bytes() {
             "max_end_offset must be at most 32",
         ),
         ("--assignments", "-", "use /dev/stdout"),
+        ("--end-window-len", "0", "end_window_len must be at least 1"),
+        ("--max-error-frac", "1.5", "max_error_frac"),
+        ("--quality-calibration", "-1", "quality_calibration"),
+        ("--quality-error-floor", "2", "quality_error_floor"),
+        ("--pair-distance-cv", "inf", "pair_distance_cv"),
+        ("--pair-tail-probability", "0", "pair_tail_probability"),
+        ("--pair-tail-probability", "1", "pair_tail_probability"),
+        ("--seed-drift-frac", "1", "seed_drift_frac"),
+        ("--kmer-len", "40", "k-mer length"),
+        ("--window-len", "10", "must be <= window_len"),
+        ("--num-windows", "0", "num_windows"),
     ] {
         run_on("", &[&format!("{flag}={bad}")])
             .0
@@ -687,4 +709,24 @@ fn stats_alone_need_a_regular_file() {
         .assert()
         .failure();
     assert!(stderr_of(&result).contains("stdin requires"));
+}
+
+#[test]
+fn tuning_flags_change_decisions() {
+    let mut rng = StdRng::seed_from_u64(70);
+    let a = random_seq(1500, &mut rng);
+    let input = fastq(&[("r0", &a, '5'), ("r1", &substituted(&a, &[700]), '5')]);
+    let exemplars = |extra: &[&str]| {
+        let mut args = vec!["--assignments", "a.tsv"];
+        args.extend(extra);
+        let (result, dir) = run_on(&input, &args);
+        result.success();
+        fs::read_to_string(dir.path().join("a.tsv")).unwrap()
+    };
+    assert_eq!(exemplars(&[]), "read_idx\texemplar_idx\n0\t0\n1\t0\n");
+    // A zero cap leaves no room for the substitution.
+    assert_eq!(
+        exemplars(&["--max-error-frac", "0"]),
+        "read_idx\texemplar_idx\n0\t0\n1\t1\n"
+    );
 }

@@ -144,9 +144,11 @@ even when identical.
 The 5% is per comparison under this model, not a bound on cluster
 contamination: a read can meet several leaders, and model mismatch changes the
 real rate. The quality coefficients, dispersion, tail probability, endpoint
-window and its error allowance, whole-read cap and seed drift are fixed
-engineering defaults. They are documented constants at the top of
-`src/ont/compare.rs`. The tests in `tests/ont_tests.rs` named
+window and its error allowance, whole-read cap and seed drift are
+engineering defaults, documented at their constants at the top of
+`src/ont/compare.rs`. Each is a field of `OntDedupParams` and a CLI tuning
+flag, so other settings can be tested without rebuilding; the defaults are
+what production should use. The tests in `tests/ont_tests.rs` named
 `default_params_*` pin the behavior they produce. The simulator, parameter
 sweeps (`examples/ont_eval.rs`) and near-miss merge-probability grid
 (`examples/ont_nearmiss.rs`) used to choose them are on the
@@ -155,8 +157,8 @@ sweeps (`examples/ont_eval.rs`) and near-miss merge-probability grid
 ## CLI and storage
 
 The CLI takes INPUT, optional OUTPUT, `--assignments`, `--protect-divergence`
-and `--no-rc`, plus expert `--max-end-offset` and `--assumed-error-rate` (see
-the README). Input is plain or gzip FASTQ, or with `--tsv` a table with ID,
+and `--no-rc`, plus expert `--max-end-offset` and `--assumed-error-rate`, and
+tuning flags for the remaining constants and seed settings (see the README). Input is plain or gzip FASTQ, or with `--tsv` a table with ID,
 sequence and quality columns; gzip is detected from content. Assignments
 are written after finalization in input order. Writing OUTPUT rereads INPUT
 (twice for TSV, which first collects exemplar IDs), so it must be a regular

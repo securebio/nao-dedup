@@ -147,9 +147,18 @@ cargo build --release --bin dedup_ont_fastq
   merge more.
 - **`--no-rc`** restricts matching to the same orientation.
 - **Expert flags:** `--max-end-offset` sets endpoint tolerance (default 2
-  bases, at most 32). `--assumed-error-rate` sets per-base noise for empty or exactly
+  bases, at most `--end-window-len`). `--assumed-error-rate` sets per-base noise for empty or exactly
   constant qualities (default 0.01); the quality scale and floor do not apply
   to these reads. The CLI reports affected reads and comparisons.
+- **Tuning flags** expose every other matching constant so other settings
+  can be tested; the defaults are the tuned values and their rationale is
+  documented at the constants in `src/ont/compare.rs`:
+  `--end-window-len` (32), `--max-end-errors` (3), `--max-error-frac` (0.12),
+  `--quality-calibration` (1.2), `--quality-error-floor` (0.002),
+  `--pair-distance-cv` (0.25), `--pair-tail-probability` (0.05),
+  `--seed-drift-frac` (0.04), and seeding's `--kmer-len` (15),
+  `--window-len` (32) and `--num-windows` (8). They appear under "Tuning" in
+  `--help`.
 
 #### Debug build: why comparisons were rejected
 
@@ -171,8 +180,8 @@ the stages run:
 
 | `result` | Meaning | `detail` |
 |---|---|---|
-| `length_cap` | Length difference exceeds the 12% whole-read cap | `length_diff`, `cap` |
-| `start_errors` / `end_errors` | More than 3 edits in the 32-base end window, even with free displacement up to `--max-end-offset` | |
+| `length_cap` | Length difference exceeds the whole-read cap (`--max-error-frac`, default 12%) | `length_diff`, `cap` |
+| `start_errors` / `end_errors` | More than `--max-end-errors` (3) edits in the end window (`--end-window-len`, 32 bases), even with free displacement up to `--max-end-offset` | |
 | `start_displaced` / `end_displaced` | A larger endpoint displacement aligns strictly more cheaply: the endpoints differ | `cost`, `displaced_cost` |
 | `no_budget` | Reads too short or noisy for any pair budget | |
 | `length_budget` | Length difference exceeds the pair budget | `length_diff`, `budget` |
@@ -269,9 +278,10 @@ Call `record_matches` before processing to query `read_match`: the leader
 each read matched, their edit distance, the pair budget and the strand.
 The matching parameters are `max_end_offset`, `protect_divergence`,
 `assumed_error_rate` and `rc_tolerant`, with the same defaults as the CLI.
-Quality calibration (1.2), per-base quality error floor (0.002), pair-distance
-CV (0.25), tail probability (0.05), and other matching constants are fixed
-engineering defaults. `OntMinimizerParams` remains configurable.
+`OntDedupParams` also holds the tuning constants (endpoint window and error
+allowance, whole-read cap, quality calibration and floor, pair-distance CV,
+tail probability and seed drift), defaulting to the tuned values, and
+`OntMinimizerParams` holds the seed settings.
 The library panics on invalid parameters, malformed nonempty Phred+33
 qualities, or nonempty quality/sequence length mismatches. The CLI reports
 these as errors.
