@@ -466,3 +466,82 @@ fn rejects_assignments_that_overwrite_redirected_stdin() {
         assert_eq!(fs::read_to_string(&input).unwrap(), contents);
     }
 }
+
+/// (id, sequence, quality character) rows as a TSV with an extra column
+/// before and after the ones we read.
+fn tsv(records: &[(&str, &str, char)]) -> String {
+    let mut text = String::from("sample\tseq_id\tquery_seq\tquery_qual\tquery_len\n");
+    for (id, seq, q) in records {
+        let qual = q.to_string().repeat(seq.len());
+        text += &format!("s1\t{id}\t{seq}\t{qual}\t{}\n", seq.len());
+    }
+    text
+}
+
+#[test]
+fn tsv_input_annotates_every_row_with_its_exemplar() {
+    let mut rng = StdRng::seed_from_u64(30);
+    let (a, b) = (random_seq(1500, &mut rng), random_seq(1200, &mut rng));
+    let input = tsv(&[
+        ("r0", &a, '5'),
+        ("r1", &b, '5'),
+        ("r2", &reverse_complement(&a), '?'), // best copy of `a`
+        ("r3", &a, '+'),
+    ]);
+    let dir = TempDir::new().unwrap();
+    let (in_path, out_path) = (dir.path().join("in.tsv.gz"), dir.path().join("out.tsv.gz"));
+    fs::write(&in_path, gzip(input.as_bytes())).unwrap();
+
+    Command::cargo_bin("dedup_ont_fastq")
+        .unwrap()
+        .args(["--tsv".as_ref(), in_path.as_os_str(), out_path.as_os_str()])
+        .assert()
+        .success();
+
+    let output = read_maybe_gz(&out_path);
+    let lines: Vec<_> = output.lines().collect();
+    let input_lines: Vec<_> = input.lines().collect();
+    assert_eq!(
+        lines[0],
+        format!("{}\tsim_dup_exemplar\tsim_dup_group_size", input_lines[0])
+    );
+    let added: Vec<_> = lines[1..]
+        .iter()
+        .zip(&input_lines[1..])
+        .map(|(out, inp)| out.strip_prefix(inp).unwrap())
+        .collect();
+    assert_eq!(added, ["\tr2\tNA", "\tr1\t1", "\tr2\t3", "\tr2\tNA"]);
+}
+
+#[test]
+fn tsv_columns_are_configurable_and_qualities_may_be_empty() {
+    let mut rng = StdRng::seed_from_u64(31);
+    let a = random_seq(1000, &mut rng);
+    let input = format!("name\tread\tq\nx\t{a}\t\ny\t{a}\t\n");
+    let dir = TempDir::new().unwrap();
+    let (in_path, assign_path) = (dir.path().join("in.tsv"), dir.path().join("a.tsv"));
+    fs::write(&in_path, input).unwrap();
+    let mut cmd = Command::cargo_bin("dedup_ont_fastq").unwrap();
+    cmd.arg(&in_path)
+        .arg("--assignments")
+        .arg(&assign_path)
+        .args(["--tsv", "--id-column", "name", "--seq-column", "read"]);
+    // The quality column still has its default name, which is missing.
+    let result = cmd.assert().failure();
+    assert!(stderr_of(&result).contains("missing column 'query_qual'"));
+    cmd.args(["--qual-column", "q"]).assert().success();
+    assert_eq!(
+        fs::read_to_string(&assign_path).unwrap(),
+        "read_idx\texemplar_idx\n0\t0\n1\t0\n"
+    );
+}
+
+#[test]
+fn tsv_column_flags_require_tsv() {
+    let result = Command::cargo_bin("dedup_ont_fastq")
+        .unwrap()
+        .args(["in.fastq", "--assignments", "a.tsv", "--seq-column", "s"])
+        .assert()
+        .failure();
+    assert!(stderr_of(&result).contains("--tsv"));
+}

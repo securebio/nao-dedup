@@ -120,6 +120,15 @@ cargo build --release --bin dedup_ont_fastq
   without OUTPUT; invalid combinations are rejected before input is read.
 - **`--assignments PATH`** writes `read_idx`/`exemplar_idx` for every read
   using 0-based input positions. OUTPUT is optional with this flag.
+- **`--tsv`** reads a tab-separated table with a header row instead of FASTQ,
+  as produced by the viral identification workflow. Reads come from the
+  `seq_id`, `query_seq` and `query_qual` columns (rename with `--id-column`,
+  `--seq-column` and `--qual-column`); other columns are carried through. An
+  empty quality uses `--assumed-error-rate`. OUTPUT then contains every input
+  row, with two columns appended as in the short-read
+  `mark_duplicates_similarity` tool: `sim_dup_exemplar` (the exemplar's ID)
+  and `sim_dup_group_size` (the group's read count on the exemplar's row,
+  `NA` on other rows).
 - **`--protect-divergence`** sets the strain divergence against which to
   protect (default 0.015, or 1.5%). Each pair gets a cutoff based on expected
   sequencing noise and this divergence. Short or noisy reads can remain
@@ -224,7 +233,7 @@ qualities, or nonempty quality/sequence length mismatches. The CLI reports
 these as errors.
 `ont::validate_quality` checks the byte range without panicking.
 
-See `src/dedup_ont_fastq.rs` for an example with file I/O.
+See `src/dedup_ont_fastq/main.rs` for an example with file I/O.
 
 ---
 

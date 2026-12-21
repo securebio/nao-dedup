@@ -152,10 +152,13 @@ sweeps (`examples/ont_eval.rs`) and near-miss merge-probability grid
 
 The CLI takes INPUT, optional OUTPUT, `--assignments`, `--protect-divergence`
 and `--no-rc`, plus expert `--max-end-offset` and `--assumed-error-rate` (see
-the README). Input is plain or gzip FASTQ, detected from content. Assignments
-are written after finalization in input order. Writing exemplar FASTQ rereads
-INPUT, so it must be a regular file; streams such as stdin require
-`--assignments` without OUTPUT.
+the README). Input is plain or gzip FASTQ, or with `--tsv` a table with ID,
+sequence and quality columns; gzip is detected from content. Assignments
+are written after finalization in input order. Writing OUTPUT rereads INPUT
+(twice for TSV, which first collects exemplar IDs), so it must be a regular
+file; streams such as stdin require `--assignments` without OUTPUT. TSV
+output keeps every row and appends `sim_dup_exemplar` and
+`sim_dup_group_size`, matching the short-read similarity tool.
 
 Leaders are packed at 2 bits per ACGT base; a leader containing any other byte
 is stored verbatim. Each also keeps a 4-byte expected-error summary. Assignments
