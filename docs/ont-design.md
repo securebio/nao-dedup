@@ -84,8 +84,10 @@ each mate's start. Here endpoints may shift by a few bases and indels move
 seeds, so a shared seed is only evidence, and offsets decide which postings
 count. For a new read, seeds are looked up window by window, from the ends
 inward. For each seed only the postings whose offset is close to the read's are
-visited: within `max_end_offset + 3` plus 4% of the larger offset, rounded up
-(indel drift). Each visited posting records which read end matched which leader
+visited: within `max_end_offset + max_end_errors` (2 + 3 by default) plus
+`seed_drift_frac` (4% by default) of the larger offset, rounded up (indel
+drift). The endpoint error allowance therefore also widens candidate
+retrieval. Each visited posting records which read end matched which leader
 end. A leader becomes a candidate once it has evidence at both ends in a
 consistent orientation: read start with leader start and read end with leader
 end (same strand), or the crossed pairing (opposite strand).
@@ -109,11 +111,13 @@ Each candidate passes these stages, cheapest first:
    than the `2 × max_end_offset` that endpoint displacement allows. Every
    base of length difference costs an edit, though, so the edit budget bounds
    it.
-2. At each end, align up to 32 bases inward from the boundary, with the outer
-   boundary anchored and the inner one free. Up to `max_end_offset` bases of
-   displacement are free and at most 3 edits are allowed. Reject if allowing
-   displacement up to `max_end_offset + 3` makes the alignment strictly
-   cheaper, so the error allowance cannot widen the endpoint tolerance.
+2. At each end, align up to `end_window_len` (default 32) bases inward from
+   the boundary, with the outer boundary anchored and the inner one free. Up
+   to `max_end_offset` bases of displacement are free and at most
+   `max_end_errors` (default 3) edits are allowed. Reject if allowing
+   displacement up to `max_end_offset + max_end_errors` makes the alignment
+   strictly cheaper, so the error allowance cannot widen the endpoint
+   tolerance. Their sum must be less than `end_window_len`.
 3. Compute the pair budget `T` (below), capped at 12%. The length difference
    must fit `T`.
 4. Compute the bounded whole-read edit distance; accept if it is at most `T`.
