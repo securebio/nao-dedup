@@ -1111,7 +1111,7 @@ mod quality_tests {
             ..Default::default()
         };
         // 0.018 * 1500 evaluates to 26.999999999999996.
-        assert!(0.018 * 1500.0 < 27.0);
+        assert!(std::hint::black_box(0.018) * 1500.0 < 27.0);
         assert_eq!(whole_read_cap(1500, 1473, &with(0.018)), 27);
         assert!(lengths_compatible(
             1500,
@@ -1139,7 +1139,7 @@ mod quality_tests {
             seed_drift_frac: 0.07,
             ..Default::default()
         };
-        assert!(0.07 * 100.0 > 7.0);
+        assert!(std::hint::black_box(0.07) * 100.0 > 7.0);
         // Default endpoint allowances are 2 + 3; drift at offset 100 is 7.
         let base = params.max_end_offset + params.max_end_errors;
         assert_eq!(base, 5);
