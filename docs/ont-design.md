@@ -207,13 +207,14 @@ with the `ont_scale` throughput and memory benchmark.
 
 ## Limitations
 
-Independent molecules can share endpoints by chance, especially at deep
-coverage of short genomes. Close strains can still merge; the pair budget does
-not guarantee a false-merge rate outside its noise model. Low-complexity
-endpoints can be ambiguous. Untrimmed shared end sequence weakens the
-endpoint check (see "Read ends"). Some duplicates are always missed: reads
-without seeds at both ends become singletons, and candidates are found only
-through seeds in the outer 256 bases of each end (8 windows of 32 by default).
+Independent molecules can share endpoints by chance, especially at deep coverage
+of short genomes. Close strains can still merge; the pair budget does not
+guarantee a false-merge rate outside its noise model. Low-complexity endpoints
+can be ambiguous. Untrimmed shared end sequence weakens the endpoint check (see
+"Read ends"). Some duplicates are always missed: reads without seeds at both
+ends become singletons (their sequences are not kept, since nothing can be
+compared with them), and candidates are found only through seeds in the outer
+256 bases of each end (8 windows of 32 by default).
 
 Runtime is single-threaded. In dense groups (many reads from one short genome)
 each read meets more candidate leaders as the group grows, so the cost per

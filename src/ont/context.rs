@@ -340,7 +340,9 @@ impl OntDedupContext {
         read.extend(seq.iter().map(u8::to_ascii_uppercase));
 
         let seeds = end_seeds(&read, &self.minimizer_params, &mut self.hash_scratch);
-        if seeds.start.is_empty() || seeds.end.is_empty() {
+        // A leader needs seeds at both ends to ever be found.
+        let indexable = !seeds.start.is_empty() && !seeds.end.is_empty();
+        if !indexable {
             self.stats.unseeded_reads += 1;
         }
         #[cfg(feature = "debug-log")]
@@ -388,10 +390,12 @@ impl OntDedupContext {
                     best_read_idx: read_idx,
                     best_score: score,
                 });
-                self.leaders.push(&read);
+                // An unindexed leader is never compared, so store an empty
+                // placeholder to keep cluster ids aligned with leader ids
+                // without keeping its sequence.
+                self.leaders.push(if indexable { &read } else { &[] });
                 self.leader_errors.push(errors);
-                // A leader needs seeds at both ends to ever be found.
-                if !seeds.start.is_empty() && !seeds.end.is_empty() {
+                if indexable {
                     for (at_end, end) in [(false, &seeds.start), (true, &seeds.end)] {
                         for seed in end {
                             let bucket = self.buckets.entry(seed.hash).or_default();
@@ -723,6 +727,50 @@ mod tests {
             ),
             Err(Rejection::NoBudget)
         );
+    }
+
+    #[test]
+    fn unindexed_leaders_store_no_sequence() {
+        use rand::{SeedableRng, rngs::StdRng};
+        let mut rng = StdRng::seed_from_u64(145);
+        let seq = random_seq(1200, &mut rng);
+        // Masked ends leave no valid seeds; the N would otherwise force
+        // verbatim storage.
+        let mut masked = seq.clone();
+        masked[..300].fill(b'N');
+        let reads = [
+            seq.clone(),
+            masked.clone(),
+            vec![b'A'; 800],
+            masked,
+            seq.clone(),
+        ];
+        let mut ctx =
+            OntDedupContext::new(OntDedupParams::default(), OntMinimizerParams::default());
+        ctx.record_matches();
+        for (idx, read) in reads.iter().enumerate() {
+            ctx.process_read_by_index(idx, read, &vec![b'5'; read.len()]);
+        }
+        assert_eq!(ctx.detailed_stats().unseeded_reads, 3);
+        // Clusters 1-3 are the unseeded reads; only cluster 0 holds bases.
+        assert_eq!(ctx.leaders.len(0), 1200);
+        for cluster in 1..4 {
+            assert_eq!(ctx.leaders.len(cluster), 0);
+        }
+        // 1200 bases at 4 per byte; nothing verbatim.
+        assert_eq!(ctx.leaders.sequence_bytes(), 300);
+        ctx.finalize();
+        assert_eq!(
+            (0..5)
+                .map(|i| ctx.get_exemplar_index(i))
+                .collect::<Vec<_>>(),
+            [0, 1, 2, 3, 0]
+        );
+        for idx in 1..4 {
+            assert!(ctx.read_match(idx).is_none());
+        }
+        let m = ctx.read_match(4).unwrap();
+        assert_eq!((m.leader_idx, m.leader_len, m.distance), (0, 1200, 0));
     }
 
     #[test]
