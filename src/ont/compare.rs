@@ -31,26 +31,6 @@ const END_CHECK_LEN: usize = 32;
 /// Edits allowed within each endpoint check window.
 const MAX_END_ERRORS: usize = 3;
 /// Upper cap on edit distance as a fraction of the longer read.
-///
-/// The pair budget, not this cap, normally decides: it already grows with
-/// each read's predicted noise. The cap is a loose backstop, set where it
-/// changes no decision for reads of usable quality:
-///
-/// - With per-base error at Q15 or better (3.2%), pair budgets stay at or
-///   below 6.4% of read length for reads up to 10 kb, about half the cap, so
-///   the cap does not bind. It starts to bind near Q12 (6.3% per read,
-///   about 12.6% predicted noise per pair) and decides every budget at Q10.
-///   `cap_binds_only_for_very_noisy_pairs` pins this.
-/// - Budgets grow linearly with predicted error, so without a cap, reads
-///   whose qualities overstate their error, or that are genuinely very noisy,
-///   could merge at almost any distance. At that point sequence evidence
-///   cannot tell a duplicate from a different molecule, and the endpoint
-///   check is left doing all the work. 12% is roughly the combined noise of
-///   two reads at Q13 (5% each), beyond which we prefer a missed duplicate to
-///   a false merge.
-/// - It bounds the work per comparison: the length precheck rejects pairs
-///   before the leader is unpacked, and bounded edit distance costs
-///   O(budget x length).
 const MAX_ERROR_FRAC: f64 = 0.12;
 /// Multiplier on usable-quality expected errors.
 const QUALITY_CALIBRATION: f64 = 1.2;
@@ -984,8 +964,9 @@ mod quality_tests {
         );
     }
 
-    /// Supports the `MAX_ERROR_FRAC` rationale: the cap binds only for pairs
-    /// whose predicted noise is far above that of usable reads.
+    /// The whole-read cap binds only for pairs whose predicted noise is far
+    /// above that of usable reads: at Q15 or better the pair budget stays at
+    /// or below 6.5% of read length.
     #[test]
     fn cap_binds_only_for_very_noisy_pairs() {
         let params = OntDedupParams::default();
