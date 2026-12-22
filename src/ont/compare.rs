@@ -6,17 +6,17 @@
 //! duplicates are defined by shared fragment endpoints, so the check has two
 //! parts:
 //!
-//! 1. **Endpoints.** At each end, the first `END_CHECK_LEN` bases are aligned
+//! 1. **Endpoints.** At each end, the first `end_window_len` bases are aligned
 //!    with the outer boundary anchored. Endpoint displacement up to
 //!    `max_end_offset` is free. The inner end of the window is free, so an
 //!    indel inside the window doesn't push the alignment off its end. At most
-//!    `MAX_END_ERRORS` edits are allowed, and a strictly cheaper alignment at
-//!    a larger displacement rejects the pair (see `end_window_matches`). An
+//!    `max_end_errors` edits are allowed, and a strictly cheaper alignment at
+//!    a larger displacement rejects the pair (see `check_end_window`). An
 //!    indel near an end is tolerated, but a different fragment endpoint is
 //!    not.
 //! 2. **Whole read.** The edit distance between the reads must be at most
 //!    a quality-derived lower-tail cutoff for a protected strain divergence,
-//!    capped at `MAX_ERROR_FRAC` of the longer read.
+//!    capped at `max_error_frac` of the longer read.
 //!
 //! After a cheap length check against the cap, the endpoint check rejects
 //! most non-duplicates before calculating the pair budget.
@@ -24,7 +24,8 @@
 use smallvec::SmallVec;
 use std::ops::Range;
 
-// Fixed engineering defaults for ONT matching.
+// Engineering defaults for ONT matching; each is a field of
+// `OntDedupParams` (and a CLI flag) so other settings can be tested.
 /// Bases inward from each boundary used for the endpoint check.
 const END_CHECK_LEN: usize = 32;
 /// Edits allowed within each endpoint check window.
@@ -45,12 +46,16 @@ const SEED_DRIFT_FRAC: f64 = 0.04;
 /// Parameters for ONT duplicate matching.
 ///
 /// Quality scores estimate sequencing noise. Reads merge only when their
-/// distance is below a fixed 5% lower-tail cutoff for strains
+/// distance is below a lower-tail cutoff (5% by default) for strains
 /// `protect_divergence` apart, subject to a whole-read cap.
+///
+/// The first four fields are the decisions a user normally makes. The rest
+/// are engineering defaults, documented at their `const` definitions in this
+/// module, and are exposed to test other settings.
 #[derive(Debug, Clone)]
 pub struct OntDedupParams {
-    /// Endpoint displacement (bases) allowed at each end at no cost; at most
-    /// the 32-base endpoint window.
+    /// Endpoint displacement (bases) allowed at each end at no cost. Together
+    /// with `max_end_errors` it must be less than `end_window_len`.
     pub max_end_offset: usize,
     /// Strain divergence against which to protect (0 < value <= 1).
     pub protect_divergence: f64,
@@ -59,6 +64,29 @@ pub struct OntDedupParams {
     pub assumed_error_rate: f64,
     /// Whether a read may match the reverse complement of another.
     pub rc_tolerant: bool,
+    /// Bases inward from each boundary used for the endpoint check
+    /// (default `END_CHECK_LEN`, 32).
+    pub end_window_len: usize,
+    /// Edits allowed within each endpoint window (default `MAX_END_ERRORS`, 3).
+    pub max_end_errors: usize,
+    /// Cap on whole-read edit distance as a fraction of the longer read
+    /// (default `MAX_ERROR_FRAC`, 0.12).
+    pub max_error_frac: f64,
+    /// Multiplier on quality-predicted expected errors (default
+    /// `QUALITY_CALIBRATION`, 1.2).
+    pub quality_calibration: f64,
+    /// Additive errors per base for reads with usable qualities (default
+    /// `QUALITY_ERROR_FLOOR`, 0.002).
+    pub quality_error_floor: f64,
+    /// Relative uncertainty in predicted pair noise (default
+    /// `PAIR_DISTANCE_CV`, 0.25).
+    pub pair_distance_cv: f64,
+    /// Lower-tail probability defining the pair budget (default
+    /// `PAIR_TAIL_PROBABILITY`, 0.05).
+    pub pair_tail_probability: f64,
+    /// Seed offset drift allowed per base of distance from the read end
+    /// (default `SEED_DRIFT_FRAC`, 0.04).
+    pub seed_drift_frac: f64,
 }
 
 impl Default for OntDedupParams {
@@ -68,6 +96,14 @@ impl Default for OntDedupParams {
             protect_divergence: 0.015,
             assumed_error_rate: 0.01,
             rc_tolerant: true,
+            end_window_len: END_CHECK_LEN,
+            max_end_errors: MAX_END_ERRORS,
+            max_error_frac: MAX_ERROR_FRAC,
+            quality_calibration: QUALITY_CALIBRATION,
+            quality_error_floor: QUALITY_ERROR_FLOOR,
+            pair_distance_cv: PAIR_DISTANCE_CV,
+            pair_tail_probability: PAIR_TAIL_PROBABILITY,
+            seed_drift_frac: SEED_DRIFT_FRAC,
         }
     }
 }
@@ -75,23 +111,70 @@ impl Default for OntDedupParams {
 impl OntDedupParams {
     /// Validate parameters before processing reads.
     pub fn validate(&self) -> Result<(), String> {
+        if self.end_window_len == 0 {
+            return Err("end_window_len must be at least 1".to_string());
+        }
         // The endpoint check aligns a fixed window; displacement beyond it
         // can't be distinguished from a different endpoint.
-        if self.max_end_offset > END_CHECK_LEN {
+        if self.max_end_offset > self.end_window_len {
             return Err(format!(
-                "max_end_offset must be at most {END_CHECK_LEN}, got {}",
-                self.max_end_offset
+                "max_end_offset must be at most {}, got {}",
+                self.end_window_len, self.max_end_offset
             ));
         }
-        for (name, value, positive) in [
-            ("protect_divergence", self.protect_divergence, true),
-            ("assumed_error_rate", self.assumed_error_rate, false),
+        if u32::try_from(self.max_end_errors).is_err() {
+            return Err(format!(
+                "max_end_errors is too large: {}",
+                self.max_end_errors
+            ));
+        }
+        // The displacement check looks for a cheaper alignment with up to
+        // max_end_offset + max_end_errors bases skipped for free. If that can
+        // skip the whole window, it aligns nothing at zero cost and rejects
+        // every pair whose ends differ at all.
+        if self.max_end_offset + self.max_end_errors >= self.end_window_len {
+            return Err(format!(
+                "max_end_offset + max_end_errors must be less than end_window_len ({}), got {} + {}",
+                self.end_window_len, self.max_end_offset, self.max_end_errors
+            ));
+        }
+        // (name, value, whether zero is excluded, whether one is excluded)
+        for (name, value, no_zero, no_one) in [
+            ("protect_divergence", self.protect_divergence, true, false),
+            ("assumed_error_rate", self.assumed_error_rate, false, false),
+            ("max_error_frac", self.max_error_frac, false, false),
+            (
+                "quality_error_floor",
+                self.quality_error_floor,
+                false,
+                false,
+            ),
+            (
+                "pair_tail_probability",
+                self.pair_tail_probability,
+                true,
+                true,
+            ),
+            // The offset range calculation divides by 1 - seed_drift_frac.
+            ("seed_drift_frac", self.seed_drift_frac, false, true),
         ] {
-            if !(0.0..=1.0).contains(&value) || (positive && value == 0.0) {
-                let lower = if positive { "greater than" } else { "at least" };
+            if !(0.0..=1.0).contains(&value)
+                || (no_zero && value == 0.0)
+                || (no_one && value == 1.0)
+            {
+                let lower = if no_zero { "greater than" } else { "at least" };
+                let upper = if no_one { "less than" } else { "at most" };
                 return Err(format!(
-                    "{name} must be {lower} 0 and at most 1, got {value}"
+                    "{name} must be {lower} 0 and {upper} 1, got {value}"
                 ));
+            }
+        }
+        for (name, value) in [
+            ("quality_calibration", self.quality_calibration),
+            ("pair_distance_cv", self.pair_distance_cv),
+        ] {
+            if !(value.is_finite() && value >= 0.0) {
+                return Err(format!("{name} must be finite and at least 0, got {value}"));
             }
         }
         Ok(())
@@ -101,29 +184,29 @@ impl OntDedupParams {
 /// Whether a seed at `a` bases from its read end in one read and `b` bases
 /// in another could belong to duplicates. Between duplicates a seed's offset
 /// differs by the endpoint displacement plus the net indels between the seed
-/// and the read end. Within `END_CHECK_LEN` of the end, and assuming the
+/// and the read end. Within `end_window_len` of the end, and assuming the
 /// shared seed is the same (homologous) k-mer in both reads, this bound is
 /// exact: the endpoint check allows at most `max_end_offset` +
-/// `MAX_END_ERRORS`. In repetitive sequence a shared seed may be a different
+/// `max_end_errors`. In repetitive sequence a shared seed may be a different
 /// copy of the k-mer, and the filter can then skip a duplicate.
 /// Further in, indels beyond the end window are only bounded by the
-/// independent `SEED_DRIFT_FRAC`, so the allowance grows with distance; this part is
+/// independent `seed_drift_frac`, so the allowance grows with distance; this part is
 /// a heuristic, not a guarantee, and a rare dense indel cluster could hide a
 /// duplicate.
 pub(super) fn offsets_compatible(a: u16, b: u16, params: &OntDedupParams) -> bool {
-    let drift = (SEED_DRIFT_FRAC * f64::from(a.max(b))).ceil() as usize;
-    usize::from(a.abs_diff(b)) <= params.max_end_offset + MAX_END_ERRORS + drift
+    let drift = ceil_exact(params.seed_drift_frac * f64::from(a.max(b)));
+    usize::from(a.abs_diff(b)) <= params.max_end_offset + params.max_end_errors + drift
 }
 
 /// The offsets `b` compatible with `a` under `offsets_compatible`, which
 /// form one contiguous range: below `a` the allowance is fixed, and above
 /// `a` it grows by at most one per base.
 pub(super) fn compatible_offset_range(a: u16, params: &OntDedupParams) -> (u16, u16) {
-    let base = params.max_end_offset + MAX_END_ERRORS;
-    let drift_at_a = (SEED_DRIFT_FRAC * f64::from(a)).ceil() as usize;
+    let base = params.max_end_offset + params.max_end_errors;
+    let drift_at_a = ceil_exact(params.seed_drift_frac * f64::from(a));
     let lo = usize::from(a).saturating_sub(base + drift_at_a) as u16;
     // Just above the largest b with b - a <= base + frac * b + 1.
-    let estimate = (f64::from(a) + base as f64 + 1.0) / (1.0 - SEED_DRIFT_FRAC);
+    let estimate = (f64::from(a) + base as f64 + 1.0) / (1.0 - params.seed_drift_frac);
     let mut hi = estimate.min(f64::from(u16::MAX)) as u16;
     while hi > a && !offsets_compatible(a, hi, params) {
         hi -= 1;
@@ -181,9 +264,10 @@ pub(crate) fn expected_errors(len: usize, qual: &[u8]) -> f32 {
 }
 
 /// Usable-quality noise; unavailable summaries have no quality-derived estimate.
-fn read_noise(len: usize, errors: f32) -> Option<f64> {
-    (errors >= 0.0)
-        .then(|| QUALITY_CALIBRATION * f64::from(errors) + QUALITY_ERROR_FLOOR * len as f64)
+fn read_noise(len: usize, errors: f32, params: &OntDedupParams) -> Option<f64> {
+    (errors >= 0.0).then(|| {
+        params.quality_calibration * f64::from(errors) + params.quality_error_floor * len as f64
+    })
 }
 
 /// Extra spread models noise misprediction, while divergence adds Poisson variance.
@@ -192,9 +276,32 @@ fn noise_variance(mu: f64, noise: f64, cv: f64) -> f64 {
 }
 
 /// Upper cap; safe for a cheap precheck before calculating the pair budget.
-pub(crate) fn whole_read_cap(a_len: usize, b_len: usize) -> usize {
-    let longer = a_len.max(b_len);
-    (MAX_ERROR_FRAC * longer as f64).floor() as usize
+pub(crate) fn whole_read_cap(a_len: usize, b_len: usize, params: &OntDedupParams) -> usize {
+    floor_exact(params.max_error_frac * a_len.max(b_len) as f64)
+}
+
+/// The integer `x` equals up to floating-point rounding error, if any.
+///
+/// A fraction times a length can land just off the integer it equals exactly
+/// (0.018 * 1500 is 26.999999999999996, 0.07 * 100 is 7.000000000000001), and
+/// flooring or ceiling would then gain or lose a whole unit. The tolerance is
+/// a few units in the last place, so genuinely fractional products such as
+/// 0.01799999999 * 1500 = 26.999999985 are left alone.
+fn near_integer(x: f64) -> Option<f64> {
+    let nearest = x.round();
+    ((x - nearest).abs() <= 4.0 * f64::EPSILON * nearest.abs().max(1.0)).then_some(nearest)
+}
+
+/// `x.floor()`, treating values within rounding error of an integer as that
+/// integer.
+fn floor_exact(x: f64) -> usize {
+    near_integer(x).unwrap_or_else(|| x.floor()) as usize
+}
+
+/// `x.ceil()`, treating values within rounding error of an integer as that
+/// integer.
+fn ceil_exact(x: f64) -> usize {
+    near_integer(x).unwrap_or_else(|| x.ceil()) as usize
 }
 
 /// None represents T=-1. Unavailable summaries get an assumed expected-error
@@ -213,7 +320,8 @@ pub(crate) fn pair_budget(
     if a_len == 0 || b_len == 0 {
         return None;
     }
-    let errors = |len, e| read_noise(len, e).unwrap_or(params.assumed_error_rate * len as f64);
+    let errors =
+        |len, e| read_noise(len, e, params).unwrap_or(params.assumed_error_rate * len as f64);
     let noise = errors(a_len, a_errors) + errors(b_len, b_errors);
     let mu = noise + params.protect_divergence * a_len.min(b_len) as f64;
     // The extra spread models misprediction of the noise, so it scales with
@@ -222,9 +330,9 @@ pub(crate) fn pair_budget(
     // every length, and longer reads would gain no power.
     lower_tail_budget(
         mu,
-        noise_variance(mu, noise, PAIR_DISTANCE_CV),
-        whole_read_cap(a_len, b_len),
-        PAIR_TAIL_PROBABILITY,
+        noise_variance(mu, noise, params.pair_distance_cv),
+        whole_read_cap(a_len, b_len, params),
+        params.pair_tail_probability,
     )
 }
 
@@ -286,20 +394,77 @@ pub(crate) fn lengths_compatible(a_len: usize, b_len: usize, budget: usize) -> b
 }
 
 /// Ranges of the start and end windows of a sequence of length `len`.
-pub(crate) fn end_windows(len: usize) -> (Range<usize>, Range<usize>) {
-    let n = END_CHECK_LEN.min(len);
+pub(crate) fn end_windows(len: usize, params: &OntDedupParams) -> (Range<usize>, Range<usize>) {
+    let n = params.end_window_len.min(len);
     (0..n, len - n..len)
 }
 
-/// Whether `a`'s ends match `b`'s, given `b`'s `end_windows`.
-pub(crate) fn ends_match(a: &[u8], b_start: &[u8], b_end: &[u8], params: &OntDedupParams) -> bool {
-    let (a_start, a_end) = end_windows(a.len());
-    if !end_window_matches(&a[a_start], b_start, params) {
-        return false;
+/// Why a candidate leader is not a duplicate of a read, by comparison stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rejection {
+    /// The length difference exceeds the whole-read cap.
+    LengthCap { cap: usize },
+    /// An endpoint window failed: the start (`at_end` false) or end.
+    Endpoint { at_end: bool, reason: EndRejection },
+    /// No nonnegative pair budget exists: the reads are too short or noisy to
+    /// rule out the protected divergence even if identical.
+    NoBudget,
+    /// The length difference exceeds the pair budget.
+    LengthBudget { budget: usize },
+    /// The whole-read edit distance exceeds the pair budget.
+    EditDistance { budget: usize },
+}
+
+impl Rejection {
+    /// Short name of the rejecting stage, for logs.
+    #[cfg(any(test, feature = "debug-log"))]
+    pub(crate) fn stage(&self) -> &'static str {
+        match self {
+            Self::LengthCap { .. } => "length_cap",
+            Self::Endpoint { at_end, reason } => match (at_end, reason) {
+                (false, EndRejection::TooManyErrors) => "start_errors",
+                (false, EndRejection::Displaced { .. }) => "start_displaced",
+                (true, EndRejection::TooManyErrors) => "end_errors",
+                (true, EndRejection::Displaced { .. }) => "end_displaced",
+            },
+            Self::NoBudget => "no_budget",
+            Self::LengthBudget { .. } => "length_budget",
+            Self::EditDistance { .. } => "edit_distance",
+        }
     }
+}
+
+/// Why an endpoint window failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EndRejection {
+    /// More than `max_end_errors` edits even with free displacement up to
+    /// `max_end_offset`.
+    TooManyErrors,
+    /// Within the error allowance at `cost`, but a larger displacement (up to
+    /// `max_end_offset + MAX_END_ERRORS`) aligns at the strictly lower
+    /// `displaced_cost`: the endpoints differ.
+    Displaced { cost: u32, displaced_cost: u32 },
+}
+
+/// Check `a`'s ends against `b`'s, given `b`'s `end_windows`.
+pub(crate) fn check_ends(
+    a: &[u8],
+    b_start: &[u8],
+    b_end: &[u8],
+    params: &OntDedupParams,
+) -> Result<(), Rejection> {
+    let (a_start, a_end) = end_windows(a.len(), params);
+    let fail = |at_end| move |reason| Rejection::Endpoint { at_end, reason };
+    check_end_window(&a[a_start], b_start, params).map_err(fail(false))?;
     // Align the 3' ends from the boundary inward too.
     let reversed = |s: &[u8]| -> SmallVec<[u8; 256]> { s.iter().rev().copied().collect() };
-    end_window_matches(&reversed(&a[a_end]), &reversed(b_end), params)
+    check_end_window(&reversed(&a[a_end]), &reversed(b_end), params).map_err(fail(true))
+}
+
+/// Whether `a`'s ends match `b`'s, given `b`'s `end_windows`.
+#[cfg(test)]
+pub(crate) fn ends_match(a: &[u8], b_start: &[u8], b_end: &[u8], params: &OntDedupParams) -> bool {
+    check_ends(a, b_start, b_end, params).is_ok()
 }
 
 #[cfg(test)]
@@ -312,7 +477,7 @@ pub(crate) fn whole_read_matches(a: &[u8], b: &[u8], budget: usize) -> bool {
 /// Edit distance alone can't tell a displaced endpoint from indels at the
 /// boundary: d extra leading bases cost the same as d insertions. Allowing
 /// errors would then quietly widen the endpoint tolerance by up to
-/// `MAX_END_ERRORS`. So two alignments are compared: the cheapest with free
+/// `max_end_errors`. So two alignments are compared: the cheapest with free
 /// displacement up to `max_end_offset` must fit the error allowance, and must
 /// cost no more than the cheapest alignment allowing displacement up to
 /// `max_end_offset + MAX_END_ERRORS`. A strictly cheaper alignment at larger
@@ -322,21 +487,35 @@ pub(crate) fn whole_read_matches(a: &[u8], b: &[u8], budget: usize) -> bool {
 /// ambiguous: shifting along a repeat can change which alignment is
 /// cheapest, so such ends may be rejected despite matching, or accepted
 /// despite a displacement within the repeat.
-fn end_window_matches(a: &[u8], b: &[u8], params: &OntDedupParams) -> bool {
-    let (m, max_errors) = (params.max_end_offset, MAX_END_ERRORS);
+fn check_end_window(a: &[u8], b: &[u8], params: &OntDedupParams) -> Result<(), EndRejection> {
+    let max_errors = params.max_end_errors;
+    // Windows are clipped to short reads, so validation against
+    // end_window_len alone can't stop a free skip from covering a whole
+    // window, which would align nothing at zero cost. Keep at least one base
+    // of each actual window aligned.
+    let limit = a.len().min(b.len()).saturating_sub(1);
+    let m = params.max_end_offset.min(limit);
     let Some(within) = anchored_end_cost(a, b, m, max_errors as u32) else {
-        return false;
+        return Err(EndRejection::TooManyErrors);
     };
     if within == 0 {
-        return true;
+        return Ok(());
     }
     // Look for a cheaper alignment with free displacement up to
     // m + max_errors: the range a within-budget alignment could have paid
     // for with errors. (Paid skips beyond that radius are still possible; in
     // tandem repeats they can find a cheaper alignment, which is part of the
     // documented ambiguity of low-complexity ends.)
-    let wider = anchored_end_cost(a, b, m + max_errors, within).unwrap_or(within);
-    within <= wider
+    let wider_skip = (params.max_end_offset + max_errors).min(limit);
+    let wider = anchored_end_cost(a, b, wider_skip, within).unwrap_or(within);
+    if within <= wider {
+        Ok(())
+    } else {
+        Err(EndRejection::Displaced {
+            cost: within,
+            displaced_cost: wider,
+        })
+    }
 }
 
 /// Banded edit distance between two end windows, read from the anchored
@@ -418,7 +597,7 @@ mod tests {
     }
 
     fn ends_match_full(a: &[u8], b: &[u8], params: &OntDedupParams) -> bool {
-        let (start, end) = end_windows(b.len());
+        let (start, end) = end_windows(b.len(), params);
         ends_match(a, &b[start], &b[end], params)
     }
 
@@ -643,8 +822,11 @@ mod quality_tests {
             protect_divergence: 0.01,
             ..Default::default()
         };
-        assert_eq!(read_noise(1000, -1.0), None);
-        assert_eq!(read_noise(1000, 10.0), Some(14.0));
+        assert_eq!(read_noise(1000, -1.0, &OntDedupParams::default()), None);
+        assert_eq!(
+            read_noise(1000, 10.0, &OntDedupParams::default()),
+            Some(14.0)
+        );
         let budget = |ea, eb| pair_budget(1000, 1200, ea, eb, &p);
         assert_eq!(budget(-1.0, -1.0), expected(22.0, 10.0, 144));
         assert_eq!(budget(10.0, -1.0), expected(14.0 + 12.0, 10.0, 144));
@@ -692,7 +874,14 @@ mod quality_tests {
                 assert_eq!(p.validate().is_ok(), valid, "{p:?}");
             }
         }
-        for (offset, valid) in [(0, true), (END_CHECK_LEN, true), (END_CHECK_LEN + 1, false)] {
+        // Offset plus the error allowance must stay inside the window.
+        let largest = END_CHECK_LEN - MAX_END_ERRORS - 1;
+        for (offset, valid) in [
+            (0, true),
+            (largest, true),
+            (largest + 1, false),
+            (END_CHECK_LEN + 1, false),
+        ] {
             let p = OntDedupParams {
                 max_end_offset: offset,
                 ..Default::default()
@@ -801,10 +990,18 @@ mod quality_tests {
 
     #[test]
     fn lengths_use_exact_integer_budget() {
-        assert_eq!(whole_read_cap(1000, 900), 120);
-        assert_eq!(whole_read_cap(900, 999), 119);
-        assert!(lengths_compatible(1000, 880, whole_read_cap(1000, 880)));
-        assert!(!lengths_compatible(1000, 879, whole_read_cap(1000, 879)));
+        assert_eq!(whole_read_cap(1000, 900, &OntDedupParams::default()), 120);
+        assert_eq!(whole_read_cap(900, 999, &OntDedupParams::default()), 119);
+        assert!(lengths_compatible(
+            1000,
+            880,
+            whole_read_cap(1000, 880, &OntDedupParams::default())
+        ));
+        assert!(!lengths_compatible(
+            1000,
+            879,
+            whole_read_cap(1000, 879, &OntDedupParams::default())
+        ));
         assert!(lengths_compatible(1000, 1015, 15));
         assert!(!lengths_compatible(1000, 1016, 15));
         assert!(lengths_compatible(1015, 1000, 15));
@@ -812,5 +1009,175 @@ mod quality_tests {
             pair_budget(0, 0, -1.0, -1.0, &OntDedupParams::default()),
             None
         );
+    }
+
+    /// The whole-read cap binds only for pairs whose predicted noise is far
+    /// above that of usable reads: at Q15 or better the pair budget stays at
+    /// or below 6.5% of read length.
+    #[test]
+    fn cap_binds_only_for_very_noisy_pairs() {
+        let params = OntDedupParams::default();
+        let budget_frac = |q: f64, len: usize| {
+            let errors = (10f64.powf(-q / 10.0) * len as f64) as f32;
+            let budget = pair_budget(len, len, errors, errors, &params).unwrap();
+            (budget, whole_read_cap(len, len, &params))
+        };
+        for len in [200, 500, 1000, 2000, 5000, 10_000] {
+            for q in [15.0, 20.0] {
+                let (budget, cap) = budget_frac(q, len);
+                assert!(budget * 100 <= len * 65 / 10, "Q{q} len={len}");
+                assert!(budget < cap);
+            }
+            let (budget, cap) = budget_frac(10.0, len);
+            assert_eq!(budget, cap, "Q10 len={len}");
+        }
+    }
+
+    #[test]
+    fn endpoint_window_and_error_allowance_are_configurable() {
+        use crate::ont::test_util::{random_seq, substitute};
+        use rand::{SeedableRng, rngs::StdRng};
+        let mut rng = StdRng::seed_from_u64(80);
+        let seq = random_seq(500, &mut rng);
+        let mut read = seq.clone();
+        substitute(&mut read, 10);
+        substitute(&mut read, 20);
+        let check = |params: &OntDedupParams| {
+            let (start, end) = end_windows(seq.len(), params);
+            check_ends(&read, &seq[start], &seq[end], params)
+        };
+        let defaults = OntDedupParams::default();
+        assert_eq!(check(&defaults), Ok(()));
+        let strict = OntDedupParams {
+            max_end_errors: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            check(&strict),
+            Err(Rejection::Endpoint {
+                at_end: false,
+                reason: EndRejection::TooManyErrors
+            })
+        );
+        // Both substitutions lie beyond an 8-base window.
+        let short_window = OntDedupParams {
+            max_end_errors: 0,
+            end_window_len: 8,
+            ..Default::default()
+        };
+        assert_eq!(check(&short_window), Ok(()));
+    }
+
+    /// Regression: the displacement check must not be able to skip the
+    /// whole endpoint window for free.
+    #[test]
+    fn displacement_allowance_must_fit_inside_the_window() {
+        use crate::ont::test_util::{random_seq, substitute};
+        use rand::{SeedableRng, rngs::StdRng};
+        let with = |end_window_len, max_end_offset, max_end_errors| OntDedupParams {
+            end_window_len,
+            max_end_offset,
+            max_end_errors,
+            ..Default::default()
+        };
+        // Offset plus errors reaching the window length is rejected, which
+        // also covers an offset equal to the window with no errors.
+        for (window, offset, errors) in [(5, 2, 3), (5, 0, 5), (32, 29, 3), (32, 32, 0)] {
+            let error = with(window, offset, errors).validate().unwrap_err();
+            assert!(
+                error.contains("must be less than end_window_len"),
+                "{error}"
+            );
+        }
+        // The largest valid allowance still accepts a substitution inside
+        // the window instead of finding a free empty alignment.
+        let mut rng = StdRng::seed_from_u64(81);
+        let seq = random_seq(1000, &mut rng);
+        let mut read = seq.clone();
+        substitute(&mut read, 4);
+        for params in [with(6, 2, 3), with(32, 28, 3)] {
+            params.validate().unwrap();
+            let (start, end) = end_windows(seq.len(), &params);
+            assert_eq!(check_ends(&read, &seq[start], &seq[end], &params), Ok(()));
+        }
+    }
+
+    /// Regression: a cap that is exactly an integer must not lose an edit to
+    /// floating-point rounding; fractional caps still round down.
+    #[test]
+    fn whole_read_cap_is_exact_at_integer_boundaries() {
+        let with = |max_error_frac| OntDedupParams {
+            max_error_frac,
+            ..Default::default()
+        };
+        // 0.018 * 1500 evaluates to 26.999999999999996.
+        assert!(std::hint::black_box(0.018) * 1500.0 < 27.0);
+        assert_eq!(whole_read_cap(1500, 1473, &with(0.018)), 27);
+        assert!(lengths_compatible(
+            1500,
+            1473,
+            whole_read_cap(1500, 1473, &with(0.018))
+        ));
+        assert_eq!(whole_read_cap(1499, 10, &with(0.018)), 26); // 26.982
+        assert_eq!(whole_read_cap(1000, 1, &with(0.12)), 120);
+        assert_eq!(whole_read_cap(999, 1, &with(0.12)), 119); // 119.88
+        // Just below an integer by more than rounding error: still floors.
+        assert_eq!(whole_read_cap(1500, 1, &with(0.01799999999)), 26); // 26.999999985
+        assert!(!lengths_compatible(
+            1500,
+            1473,
+            whole_read_cap(1500, 1473, &with(0.01799999999))
+        ));
+    }
+
+    /// Regression: seed drift that is an exact integer must not round up
+    /// because the product lands just above it (0.07 * 100 is
+    /// 7.000000000000001).
+    #[test]
+    fn seed_drift_is_exact_at_integer_boundaries() {
+        let params = OntDedupParams {
+            seed_drift_frac: 0.07,
+            ..Default::default()
+        };
+        assert!(std::hint::black_box(0.07) * 100.0 > 7.0);
+        // Default endpoint allowances are 2 + 3; drift at offset 100 is 7.
+        let base = params.max_end_offset + params.max_end_errors;
+        assert_eq!(base, 5);
+        assert!(offsets_compatible(88, 100, &params)); // 12
+        assert!(!offsets_compatible(87, 100, &params)); // 13
+        assert!(!offsets_compatible(100, 87, &params));
+        // b = 99: drift ceil(6.93) = 7, distance 12. b = 100: distance 13.
+        assert_eq!(compatible_offset_range(87, &params).1, 99);
+        // Below a = 100 the allowance is 5 + 7.
+        assert_eq!(compatible_offset_range(100, &params).0, 88);
+        // Fractional drift still rounds up: 0.07 * 101 = 7.07 gives 8.
+        assert!(offsets_compatible(88, 101, &params)); // 13
+        assert!(!offsets_compatible(87, 101, &params)); // 14
+    }
+
+    /// Regression: on reads shorter than the endpoint window, the
+    /// displacement check must still align part of the clipped window.
+    #[test]
+    fn displacement_check_keeps_overlap_in_clipped_windows() {
+        use crate::ont::test_util::{random_seq, substitute};
+        use rand::{SeedableRng, rngs::StdRng};
+        let mut rng = StdRng::seed_from_u64(3);
+        let seq = random_seq(20, &mut rng);
+        let mut read = seq.clone();
+        substitute(&mut read, 10);
+        // Valid against the 32-base window, but 2 + 18 covers a 20-base read.
+        for max_end_errors in [17, 18, 25] {
+            let params = OntDedupParams {
+                max_end_errors,
+                ..Default::default()
+            };
+            params.validate().unwrap();
+            let (start, end) = end_windows(seq.len(), &params);
+            assert_eq!(
+                check_ends(&read, &seq[start], &seq[end], &params),
+                Ok(()),
+                "max_end_errors={max_end_errors}"
+            );
+        }
     }
 }

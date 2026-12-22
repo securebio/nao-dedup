@@ -104,38 +104,159 @@ share both endpoints and match within an indel-aware edit budget. Opposite
 strands match by default. Read ends should be fragment ends, so trim adapters,
 barcodes and primers first. See [docs/ont-design.md](docs/ont-design.md).
 
+The interface follows the Illumina similarity tool used by the pipeline,
+`mark_duplicates_similarity`: input and output are named (`-i/--input`,
+`-o/--output`), input is a TSV by default, and the output adds the same
+`sim_dup_exemplar` and `sim_dup_group_size` columns. Keeping them in line lets
+the ONT and short-read pipeline steps call their tools the same way. FASTQ
+input is opt-in with `--fastq`.
+
 ```bash
 cargo build --release --bin dedup_ont_fastq
-./target/release/dedup_ont_fastq input.fastq.gz output.fastq.gz \
+# TSV (default): every row, annotated with its exemplar
+./target/release/dedup_ont_fastq -i hits.tsv.gz -o hits_dedup.tsv.gz
+# FASTQ: exemplar reads only
+./target/release/dedup_ont_fastq --fastq -i input.fastq.gz -o output.fastq.gz \
   --assignments assignments.tsv
 ```
 
-- **INPUT** accepts plain or gzip FASTQ, detected by content. Reads stream
-  directly into clustering.
-- **OUTPUT** contains one exemplar per group, preserving record text except
-  for normalizing line endings to `\n`. A `.gz` suffix enables gzip compression;
-  plain output can go to `/dev/stdout` for a parallel compressor.
-  Writing FASTQ requires a second pass, so INPUT must be a regular file.
-  Streams (including `-` for stdin and named pipes) require `--assignments`
-  without OUTPUT; invalid combinations are rejected before input is read.
-- **`--assignments PATH`** writes `read_idx`/`exemplar_idx` for every read
-  using 0-based input positions. OUTPUT is optional with this flag.
-- **`--protect-divergence`** sets the strain divergence against which to
-  protect (default 0.015, or 1.5%). Each pair gets a cutoff based on expected
-  sequencing noise and this divergence. Short or noisy reads can remain
-  unmerged when the evidence is insufficient. Lower values protect closer
-  strains and make merging stricter, keeping more duplicates; higher values
-  merge more.
-- **`--no-rc`** restricts matching to the same orientation.
-- **Expert flags:** `--max-end-offset` sets endpoint tolerance (default 2
-  bases, at most 32). `--assumed-error-rate` sets per-base noise for empty or exactly
-  constant qualities (default 0.01); the quality scale and floor do not apply
-  to these reads. The CLI reports affected reads and comparisons.
+### Command-line reference
+
+Run `dedup_ont_fastq --help` for the same list. At least one of `--output`,
+`--assignments` or `--stats` is required.
+
+**Input and output**
+
+| Argument | Default | Description |
+|---|---|---|
+| `--input PATH` (`-i`) | required | Input reads: a TSV, or FASTQ with `--fastq`. Plain or gzip, detected by content. `-` reads stdin. |
+| `--output PATH` (`-o`) | none | Output file, gzip-compressed if it ends in `.gz`. TSV input writes every row with `sim_dup_exemplar` and `sim_dup_group_size` appended; FASTQ input writes one exemplar per group. |
+| `--assignments PATH` | none | Write `read_idx`/`exemplar_idx` for every read, using 0-based input positions. |
+| `--stats PATH` | none | Write per-read similarity to the leader and exemplar (see [Stats output](#stats-output)). Gzip if it ends in `.gz`. |
+| `--fastq` | off | Read FASTQ instead of the default TSV (see [TSV input](#tsv-input)). |
+| `--id-column NAME` | `seq_id` | TSV column holding the read ID. Not with `--fastq`. |
+| `--seq-column NAME` | `query_seq` | TSV column holding the read sequence. Not with `--fastq`. |
+| `--qual-column NAME` | `query_qual` | TSV column holding the Phred+33 quality string, which may be empty. Not with `--fastq`. |
+
+**Matching**
+
+| Argument | Default | Description |
+|---|---|---|
+| `--protect-divergence FRAC` | 0.015 | Strain divergence against which to protect. Each pair gets a cutoff based on expected sequencing noise and this divergence; short or noisy reads can remain unmerged when the evidence is insufficient. Lower values protect closer strains and merge less; higher values merge more. Greater than 0, at most 1. |
+| `--no-rc` | off | Only match reads in the same orientation (for directional libraries). |
+| `--max-end-offset N` | 2 | Endpoint displacement (bases) allowed at each end at no cost. `--max-end-offset` + `--max-end-errors` must be less than `--end-window-len`, so the displacement check can't skip the whole window. |
+| `--assumed-error-rate FRAC` | 0.01 | 0 to 1. Per-base noise for reads with empty or exactly constant qualities; the quality calibration and floor do not apply to these reads. The CLI reports how many reads and comparisons used it. |
+
+**Tuning.** These expose the remaining matching constants and seed settings
+so other settings can be tested without rebuilding. The defaults are the
+tuned values; see the constants at the top of `src/ont/compare.rs` and
+`src/ont/seeds.rs`.
+
+| Argument | Default | Description |
+|---|---|---|
+| `--end-window-len N` | 32 | Bases inward from each read end aligned by the endpoint check. Must exceed `--max-end-offset` + `--max-end-errors`. |
+| `--max-end-errors N` | 3 | Edits allowed within each endpoint window. |
+| `--max-error-frac FRAC` | 0.12 | Cap on whole-read edit distance, as a fraction of the longer read. 0 to 1. |
+| `--quality-calibration X` | 1.2 | Multiplier on quality-predicted expected errors. At least 0. |
+| `--quality-error-floor FRAC` | 0.002 | Additive errors per base for reads with usable qualities. 0 to 1. |
+| `--pair-distance-cv X` | 0.25 | Relative uncertainty in predicted pair noise (pair budget dispersion). At least 0. |
+| `--pair-tail-probability FRAC` | 0.05 | Lower-tail probability that defines the pair budget. Between 0 and 1, exclusive. |
+| `--seed-drift-frac FRAC` | 0.04 | Seed offset drift allowed per base of distance from the read end. At least 0, less than 1. |
+| `--kmer-len N` | 15 | Seed k-mer length, 2 to 32, at most `--window-len`. |
+| `--window-len N` | 32 | Length of each seed window. |
+| `--num-windows N` | 8 | Seed windows at each read end. At least 1; `--num-windows` × `--window-len` at most 65535. |
+
+**Debug builds only**
+
+| Argument | Default | Description |
+|---|---|---|
+| `--debug-log PATH` | none | Write a TSV line for every comparison and for every read that starts a cluster (see [Debug build](#debug-build-why-comparisons-were-rejected)). |
+
+### Input and output details
+
+- **`--input`** streams directly into clustering. `--output` and `--stats`
+  reread it, so it must then be a regular file. Streams (including `-` for
+  stdin and named pipes) require `--assignments` alone; invalid combinations
+  are rejected before input is read.
+- **`--output`** for FASTQ input preserves record text except for normalizing
+  line endings to `\n`. Plain output can go to `/dev/stdout` for a parallel
+  compressor.
+
+#### TSV input
+
+By default, input is a tab-separated table with a header row, as produced by the
+viral identification workflow. Reads come from the `seq_id`, `query_seq` and
+`query_qual` columns (rename with `--id-column`, `--seq-column` and
+`--qual-column`), which must be three different columns, each named once in the
+header; other columns are carried through. Every row must have as many
+tab-separated fields as the header, so the appended columns line up; other rows
+are an error naming the line. An empty quality uses `--assumed-error-rate`.
+`--output` then contains every input row, with two columns appended as in the
+short-read `mark_duplicates_similarity` tool: `sim_dup_exemplar` (the exemplar's
+ID) and `sim_dup_group_size` (the group's read count on the exemplar's row, `NA`
+on other rows). Exemplar IDs must be non-empty and differ between groups, or
+`--output` is refused, since `sim_dup_exemplar` would not identify the group.
+Input that already has either column is refused when writing `--output`, rather
+than gaining a second copy, so run the tool before any step that pads those
+columns.
+
+Each invocation is one deduplication group: every row is clustered with every
+other, and columns such as sample or library are carried through but not used
+to partition. Run the tool once per sample (or library) so a read is never
+assigned to an exemplar from another one.
+
+#### Stats output
+
+`--stats PATH` writes one TSV row per read describing its cluster and how
+similar it is to the cluster's leader (the read it was compared with) and
+exemplar (the read kept): `read_idx`, `read_id`, `read_len`, `mean_quality`,
+`cluster_size`, `leader_idx`, `exemplar_idx`, then for the leader
+`strand_to_leader`, `distance_to_leader` (edit distance), `budget_to_leader`
+(the pair budget it fit, `NA` for leaders) and `identity_to_leader`, and for
+the exemplar `strand_to_exemplar`, `distance_to_exemplar` and
+`identity_to_exemplar`. Identity is `1 - distance / longer length`. A summary
+of identities (mean, minimum, 5th percentile and median over reads other than
+the leader or exemplar) is printed to stderr. Percentiles are nearest-rank
+observed values, the value at sorted index `round((n - 1) * q)`, so with an
+even count the median is the upper middle value. Without `--stats`, none of
+this work is done.
+
+#### Debug build: why comparisons were rejected
+
+Builds with the `debug-log` feature add `--debug-log PATH`, which writes a TSV
+line for every candidate comparison and for every read that starts a new
+cluster. The feature is off by default, so production builds carry none of
+this code.
+
+```bash
+cargo build --release --features debug-log --bin dedup_ont_fastq
+./target/release/dedup_ont_fastq -i hits.tsv.gz --assignments a.tsv \
+  --debug-log debug.tsv
+```
+
+Columns are `read_idx`, `leader_idx` (0-based input positions), `strand`
+(`same`/`opposite`), `read_len`, `leader_len`, `result` and `detail`. `result`
+is `match`, `new_cluster`, or the stage that rejected the pair, in the order
+the stages run:
+
+| `result` | Meaning | `detail` |
+|---|---|---|
+| `length_cap` | Length difference exceeds the whole-read cap (`--max-error-frac`, default 12%) | `length_diff`, `cap` |
+| `start_errors` / `end_errors` | More than `--max-end-errors` (3) edits in the end window (`--end-window-len`, 32 bases), even with free displacement up to `--max-end-offset` | |
+| `start_displaced` / `end_displaced` | A larger endpoint displacement aligns strictly more cheaply: the endpoints differ | `cost`, `displaced_cost` |
+| `no_budget` | Reads too short or noisy for any pair budget | |
+| `length_budget` | Length difference exceeds the pair budget | `length_diff`, `budget` |
+| `edit_distance` | Whole-read edit distance exceeds the pair budget | `budget` |
+| `match` | Read joins the leader's cluster | `distance`, `budget` |
+| `new_cluster` | No candidate matched; the read becomes a leader | `candidates` compared, seeds found at each end |
+
+A read is compared only with leaders that share seeds at both ends, so a
+`new_cluster` line with `candidates=0` means no leader got that far.
 
 For a single pass from plain or gzip stdin, write assignments only:
 
 ```bash
-cat input.fastq.gz | ./target/release/dedup_ont_fastq - --assignments assignments.tsv
+cat hits.tsv.gz | ./target/release/dedup_ont_fastq -i - --assignments assignments.tsv
 ```
 
 The CLI targets Unix-like systems. For use from Rust, see
@@ -214,17 +335,21 @@ this library with file I/O.
 
 From Rust, use `nao_dedup::ont::OntDedupContext`: feed sequence/quality slices
 with `process_read_by_index`, then `finalize` and query `get_exemplar_index`.
+Call `record_matches` before processing to query `read_match`: the leader
+each read matched, their edit distance, the pair budget and the strand.
 The matching parameters are `max_end_offset`, `protect_divergence`,
 `assumed_error_rate` and `rc_tolerant`, with the same defaults as the CLI.
-Quality calibration (1.2), per-base quality error floor (0.002), pair-distance
-CV (0.25), tail probability (0.05), and other matching constants are fixed
-engineering defaults. `OntMinimizerParams` remains configurable.
+`OntDedupParams` also holds the tuning constants (endpoint window and error
+allowance, whole-read cap, quality calibration and floor, pair-distance CV,
+tail probability and seed drift), defaulting to the tuned values, and
+`OntMinimizerParams` holds the seed settings.
 The library panics on invalid parameters, malformed nonempty Phred+33
 qualities, or nonempty quality/sequence length mismatches. The CLI reports
 these as errors.
-`ont::validate_quality` checks the byte range without panicking.
+`ont::validate_quality` checks the byte range without panicking, and
+`ont::reverse_complement` applies the orientation rule used in matching.
 
-See `src/dedup_ont_fastq.rs` for an example with file I/O.
+See `src/dedup_ont_fastq/main.rs` for an example with file I/O.
 
 ---
 

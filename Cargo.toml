@@ -2,6 +2,9 @@
 name = "nao_dedup"
 version = "0.1.0"
 edition = "2024"
+# Keep `cargo run` running the original Illumina tool now that the package
+# has a second binary; use `--bin dedup_ont_fastq` for ONT.
+default-run = "dedup_interleaved_fastq"
 
 [lib]
 name = "nao_dedup"
@@ -13,7 +16,11 @@ path = "src/dedup_interleaved_fastq.rs"
 
 [[bin]]
 name = "dedup_ont_fastq"
-path = "src/dedup_ont_fastq.rs"
+path = "src/dedup_ont_fastq/main.rs"
+
+[features]
+# Log why each ONT comparison was rejected (dedup_ont_fastq --debug-log).
+debug-log = []
 
 [dependencies]
 ahash = "0.8"

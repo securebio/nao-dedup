@@ -51,6 +51,12 @@ impl LeaderStore {
         id
     }
 
+    /// Bytes holding sequence, packed and verbatim.
+    #[cfg(test)]
+    pub(crate) fn sequence_bytes(&self) -> usize {
+        self.packed.len() + self.verbatim.values().map(|seq| seq.len()).sum::<usize>()
+    }
+
     pub(crate) fn len(&self, id: u32) -> usize {
         match self.verbatim.get(&id) {
             Some(seq) => seq.len(),

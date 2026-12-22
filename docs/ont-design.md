@@ -84,21 +84,28 @@ each mate's start. Here endpoints may shift by a few bases and indels move
 seeds, so a shared seed is only evidence, and offsets decide which postings
 count. For a new read, seeds are looked up window by window, from the ends
 inward. For each seed only the postings whose offset is close to the read's are
-visited: within `max_end_offset + 3` plus 4% of the larger offset, rounded up
-(indel drift). Each visited posting records which read end matched which leader
+visited: within `max_end_offset + max_end_errors` (2 + 3 by default) plus
+`seed_drift_frac` (4% by default) of the larger offset, rounded up (indel
+drift). The endpoint error allowance therefore also widens candidate
+retrieval. Each visited posting records which read end matched which leader
 end. A leader becomes a candidate once it has evidence at both ends in a
 consistent orientation: read start with leader start and read end with leader
 end (same strand), or the crossed pairing (opposite strand).
 
-Candidates are not ranked. Seeds are processed window by window from the ends
-inward; in each window the start seed's postings are visited before the end
-seed's, each bucket in offset order, then leader creation order. Leaders queue
-as their evidence completes, the queue is aligned after both lookups, and the
-first match ends the search. Seeds near the ends are the most position-specific,
-so true duplicates usually qualify after a few lookups, without scanning the
-large buckets of inner seeds. Evidence picks the orientation to try first; the
-other allowed orientation is tried if needed. Beyond the endpoint window and in
-repeats the offset filter is a heuristic and can miss a duplicate.
+Candidates are not ranked. Seeds are processed in pairs from the ends inward:
+the i-th seed from the start with the i-th seed from the end. A window with no
+valid seed (every k-mer in it is a homopolymer or has a non-ACGT base) is
+skipped rather than leaving a gap, so that end advances to its next valid window
+and the two ends can pair windows at different depths; when one end runs out of
+seeds the other's remaining seeds are visited alone. Within a pair the start
+seed's postings are visited before the end seed's, each bucket in offset order,
+then leader creation order. Leaders queue as their evidence completes, the queue
+is aligned after both lookups, and the first match ends the search. Seeds near
+the ends are the most position-specific, so true duplicates usually qualify
+after a few lookups, without scanning the large buckets of inner seeds. Evidence
+picks the orientation to try first; the other allowed orientation is tried if
+needed. Beyond the endpoint window and in repeats the offset filter is a
+heuristic and can miss a duplicate.
 
 ### Comparing a candidate
 
@@ -109,11 +116,13 @@ Each candidate passes these stages, cheapest first:
    than the `2 × max_end_offset` that endpoint displacement allows. Every
    base of length difference costs an edit, though, so the edit budget bounds
    it.
-2. At each end, align up to 32 bases inward from the boundary, with the outer
-   boundary anchored and the inner one free. Up to `max_end_offset` bases of
-   displacement are free and at most 3 edits are allowed. Reject if allowing
-   displacement up to `max_end_offset + 3` makes the alignment strictly
-   cheaper, so the error allowance cannot widen the endpoint tolerance.
+2. At each end, align up to `end_window_len` (default 32) bases inward from
+   the boundary, with the outer boundary anchored and the inner one free. Up
+   to `max_end_offset` bases of displacement are free and at most
+   `max_end_errors` (default 3) edits are allowed. Reject if allowing
+   displacement up to `max_end_offset + max_end_errors` makes the alignment
+   strictly cheaper, so the error allowance cannot widen the endpoint
+   tolerance. Their sum must be less than `end_window_len`.
 3. Compute the pair budget `T` (below), capped at 12%. The length difference
    must fit `T`.
 4. Compute the bounded whole-read edit distance; accept if it is at most `T`.
@@ -140,9 +149,11 @@ even when identical.
 The 5% is per comparison under this model, not a bound on cluster
 contamination: a read can meet several leaders, and model mismatch changes the
 real rate. The quality coefficients, dispersion, tail probability, endpoint
-window and its error allowance, whole-read cap and seed drift are fixed
-engineering defaults. They are documented constants at the top of
-`src/ont/compare.rs`. The tests in `tests/ont_tests.rs` named
+window and its error allowance, whole-read cap and seed drift are
+engineering defaults, documented at their constants at the top of
+`src/ont/compare.rs`. Each is a field of `OntDedupParams` and a CLI tuning
+flag, so other settings can be tested without rebuilding; the defaults are
+what production should use. The tests in `tests/ont_tests.rs` named
 `default_params_*` pin the behavior they produce. The simulator, parameter
 sweeps (`examples/ont_eval.rs`) and near-miss merge-probability grid
 (`examples/ont_nearmiss.rs`) used to choose them are on the
@@ -150,12 +161,25 @@ sweeps (`examples/ont_eval.rs`) and near-miss merge-probability grid
 
 ## CLI and storage
 
-The CLI takes INPUT, optional OUTPUT, `--assignments`, `--protect-divergence`
-and `--no-rc`, plus expert `--max-end-offset` and `--assumed-error-rate` (see
-the README). Input is plain or gzip FASTQ, detected from content. Assignments
-are written after finalization in input order. Writing exemplar FASTQ rereads
-INPUT, so it must be a regular file; streams such as stdin require
-`--assignments` without OUTPUT.
+The CLI takes `-i/--input`, optional `-o/--output`, `--assignments`,
+`--protect-divergence` and `--no-rc`, plus expert `--max-end-offset` and
+`--assumed-error-rate`, and tuning flags for the remaining constants and seed
+settings (see the README). Input is a TSV with ID, sequence and quality columns
+by default, or plain or gzip FASTQ with `--fastq`; gzip is detected from
+content. Named paths and TSV-by-default keep the interface in line with the
+Illumina similarity tool, `mark_duplicates_similarity`, which reads only TSV,
+so the ONT and short-read pipeline steps call their tools the same way.
+Assignments are written after finalization in input order. Writing `--output`
+rereads the input (twice for TSV, which first collects exemplar IDs), so it
+must be a regular file, as it must for `--stats`; streams such as stdin require
+`--assignments` alone. TSV output keeps every row and appends
+`sim_dup_exemplar` and `sim_dup_group_size`, matching the short-read similarity
+tool. `--stats` writes each read's edit distance and identity to its leader
+(recorded during clustering) and to its exemplar (computed in a later pass,
+bounded by the sum of both reads' distances to the leader). Builds with the
+`debug-log` Cargo feature add `--debug-log`, which records the stage that
+rejected each comparison (see the README); without the feature the logging code
+is compiled out.
 
 Leaders are packed at 2 bits per ACGT base; a leader containing any other byte
 is stored verbatim. Each also keeps a 4-byte expected-error summary. Assignments
@@ -183,13 +207,14 @@ with the `ont_scale` throughput and memory benchmark.
 
 ## Limitations
 
-Independent molecules can share endpoints by chance, especially at deep
-coverage of short genomes. Close strains can still merge; the pair budget does
-not guarantee a false-merge rate outside its noise model. Low-complexity
-endpoints can be ambiguous. Untrimmed shared end sequence weakens the
-endpoint check (see "Read ends"). Some duplicates are always missed: reads
-without seeds at both ends become singletons, and candidates are found only
-through seeds in the outer 256 bases of each end (8 windows of 32 by default).
+Independent molecules can share endpoints by chance, especially at deep coverage
+of short genomes. Close strains can still merge; the pair budget does not
+guarantee a false-merge rate outside its noise model. Low-complexity endpoints
+can be ambiguous. Untrimmed shared end sequence weakens the endpoint check (see
+"Read ends"). Some duplicates are always missed: reads without seeds at both
+ends become singletons (their sequences are not kept, since nothing can be
+compared with them), and candidates are found only through seeds in the outer
+256 bases of each end (8 windows of 32 by default).
 
 Runtime is single-threaded. In dense groups (many reads from one short genome)
 each read meets more candidate leaders as the group grows, so the cost per
