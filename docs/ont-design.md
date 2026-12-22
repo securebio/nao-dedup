@@ -92,15 +92,20 @@ end. A leader becomes a candidate once it has evidence at both ends in a
 consistent orientation: read start with leader start and read end with leader
 end (same strand), or the crossed pairing (opposite strand).
 
-Candidates are not ranked. Seeds are processed window by window from the ends
-inward; in each window the start seed's postings are visited before the end
-seed's, each bucket in offset order, then leader creation order. Leaders queue
-as their evidence completes, the queue is aligned after both lookups, and the
-first match ends the search. Seeds near the ends are the most position-specific,
-so true duplicates usually qualify after a few lookups, without scanning the
-large buckets of inner seeds. Evidence picks the orientation to try first; the
-other allowed orientation is tried if needed. Beyond the endpoint window and in
-repeats the offset filter is a heuristic and can miss a duplicate.
+Candidates are not ranked. Seeds are processed in pairs from the ends inward:
+the i-th seed from the start with the i-th seed from the end. A window with no
+valid seed (every k-mer in it is a homopolymer or has a non-ACGT base) is
+skipped rather than leaving a gap, so that end advances to its next valid window
+and the two ends can pair windows at different depths; when one end runs out of
+seeds the other's remaining seeds are visited alone. Within a pair the start
+seed's postings are visited before the end seed's, each bucket in offset order,
+then leader creation order. Leaders queue as their evidence completes, the queue
+is aligned after both lookups, and the first match ends the search. Seeds near
+the ends are the most position-specific, so true duplicates usually qualify
+after a few lookups, without scanning the large buckets of inner seeds. Evidence
+picks the orientation to try first; the other allowed orientation is tried if
+needed. Beyond the endpoint window and in repeats the offset filter is a
+heuristic and can miss a duplicate.
 
 ### Comparing a candidate
 
