@@ -673,7 +673,8 @@ fn debug_log_explains_each_comparison() {
         ("r2", &a, '5'),
         ("r3", &b, '5'),
     ]);
-    let (_, dir) = run_on(&input, &["--debug-log", "debug.tsv"]);
+    let (result, dir) = run_on(&input, &["--debug-log", "debug.tsv"]);
+    result.success();
     let log = fs::read_to_string(dir.path().join("debug.tsv")).unwrap();
     let lines: Vec<Vec<&str>> = log.lines().map(|l| l.split('\t').collect()).collect();
     assert_eq!(
@@ -738,6 +739,7 @@ fn stats_report_similarity_to_leader_and_exemplar() {
         ("r3", &b, '5'),
     ]);
     let (result, dir) = run_on(&input, &["--stats", "stats.tsv.gz"]);
+    let result = result.success();
     let stderr = stderr_of(&result);
     assert!(stderr.contains("Identity to leader (2 reads)"), "{stderr}");
     assert!(
@@ -792,6 +794,80 @@ fn stats_report_similarity_to_leader_and_exemplar() {
     }
     assert_eq!(rows[1][9], "NA"); // leaders have no budget
     assert_ne!(rows[2][9], "NA");
+}
+
+#[test]
+fn tsv_stats_with_and_without_output() {
+    let mut rng = StdRng::seed_from_u64(51);
+    let (a, b) = (random_seq(1500, &mut rng), random_seq(1200, &mut rng));
+    let a700 = substituted(&a, &[700]);
+    let a900_rc = reverse_complement(&substituted(&a, &[900]));
+    // r2 has an empty quality; r3, the best copy, comes after other members.
+    let input = format!(
+        "seq_id\tquery_seq\tquery_qual\n\
+         r0\t{a}\t{}\n\
+         r1\t{b}\t{}\n\
+         r2\t{a700}\t\n\
+         r3\t{a900_rc}\t{}\n",
+        "5".repeat(1500),
+        "5".repeat(1200),
+        "?".repeat(1500),
+    );
+    let dir = TempDir::new().unwrap();
+    let in_path = dir.path().join("in.tsv");
+    fs::write(&in_path, &input).unwrap();
+    let run = |extra: &[&str]| {
+        Command::cargo_bin("dedup_ont_fastq")
+            .unwrap()
+            .current_dir(dir.path())
+            .arg("-i")
+            .arg(&in_path)
+            .args(extra)
+            .assert()
+            .success();
+    };
+    // Stats alone, then stats alongside annotated output.
+    run(&["--stats", "alone.tsv"]);
+    run(&["--stats", "both.tsv", "-o", "out.tsv"]);
+    let stats = fs::read_to_string(dir.path().join("alone.tsv")).unwrap();
+    assert_eq!(
+        stats,
+        fs::read_to_string(dir.path().join("both.tsv")).unwrap()
+    );
+    let rows: Vec<Vec<&str>> = stats
+        .lines()
+        .skip(1)
+        .map(|l| l.split('\t').collect())
+        .collect();
+    // Columns after read_idx and budget_to_leader, which depends on the model.
+    fn summary<'a>(r: &[&'a str]) -> Vec<&'a str> {
+        [&r[1..9], &r[10..]].concat()
+    }
+    let expected: [&[&str]; 4] = [
+        &[
+            "r0", "1500", "20.00", "3", "0", "3", "same", "0", "1.0000", "opposite", "1", "0.9993",
+        ],
+        &[
+            "r1", "1200", "20.00", "1", "1", "1", "same", "0", "1.0000", "same", "0", "1.0000",
+        ],
+        &[
+            "r2", "1500", "NA", "3", "0", "3", "same", "1", "0.9993", "opposite", "2", "0.9987",
+        ],
+        &[
+            "r3", "1500", "30.00", "3", "0", "3", "opposite", "1", "0.9993", "same", "0", "1.0000",
+        ],
+    ];
+    for (row, want) in rows.iter().zip(expected) {
+        assert_eq!(summary(row), want, "{row:?}");
+    }
+    assert_eq!(rows.len(), 4);
+    let output = fs::read_to_string(dir.path().join("out.tsv")).unwrap();
+    let added: Vec<_> = output
+        .lines()
+        .skip(1)
+        .map(|l| l.splitn(4, '\t').nth(3).unwrap())
+        .collect();
+    assert_eq!(added, ["r3\tNA", "r1\t1", "r3\tNA", "r3\t3"]);
 }
 
 #[test]
