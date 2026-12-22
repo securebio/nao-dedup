@@ -597,6 +597,44 @@ fn tsv_input_annotates_every_row_with_its_exemplar() {
 }
 
 #[test]
+fn tsv_output_refuses_already_annotated_input() {
+    let mut rng = StdRng::seed_from_u64(32);
+    let a = random_seq(1000, &mut rng);
+    let dir = TempDir::new().unwrap();
+    for column in ["sim_dup_exemplar", "sim_dup_group_size"] {
+        let in_path = dir.path().join("in.tsv");
+        fs::write(
+            &in_path,
+            format!("seq_id\tquery_seq\tquery_qual\t{column}\nr0\t{a}\t\tNA\n"),
+        )
+        .unwrap();
+        let out = dir.path().join("out.tsv");
+        let result = Command::cargo_bin("dedup_ont_fastq")
+            .unwrap()
+            .arg("-i")
+            .arg(&in_path)
+            .arg("-o")
+            .arg(&out)
+            .assert()
+            .failure();
+        assert!(
+            stderr_of(&result).contains(&format!("already has a {column} column")),
+            "{column}"
+        );
+        assert!(!out.exists());
+        // Without annotated output the columns don't conflict.
+        Command::cargo_bin("dedup_ont_fastq")
+            .unwrap()
+            .arg("-i")
+            .arg(&in_path)
+            .arg("--assignments")
+            .arg(dir.path().join("a.tsv"))
+            .assert()
+            .success();
+    }
+}
+
+#[test]
 fn tsv_columns_are_configurable_and_qualities_may_be_empty() {
     let mut rng = StdRng::seed_from_u64(31);
     let a = random_seq(1000, &mut rng);

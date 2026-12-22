@@ -193,7 +193,9 @@ other rows are an error naming the line. An empty quality uses
 `--assumed-error-rate`. `--output` then contains every input row, with two
 columns appended as in the short-read `mark_duplicates_similarity` tool:
 `sim_dup_exemplar` (the exemplar's ID) and `sim_dup_group_size` (the group's
-read count on the exemplar's row, `NA` on other rows).
+read count on the exemplar's row, `NA` on other rows). Input that already has
+either column is refused when writing `--output`, rather than gaining a
+second copy, so run the tool before any step that pads those columns.
 
 #### Stats output
 

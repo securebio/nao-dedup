@@ -154,6 +154,9 @@ struct Cli {
     debug_log: Option<PathBuf>,
 }
 
+/// Columns appended to TSV output, as in the Illumina similarity tool.
+const ANNOTATION_COLUMNS: [&str; 2] = ["sim_dup_exemplar", "sim_dup_group_size"];
+
 impl Cli {
     fn tsv_columns(&self) -> Option<TsvColumns> {
         (!self.fastq).then(|| TsvColumns {
@@ -289,6 +292,19 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     check_distinct_paths(&cli)?;
     let tsv = cli.tsv_columns();
     let mut reader = open_input(&cli.input, tsv.as_ref())?;
+    // Appending a second copy of the annotation columns would leave
+    // downstream readers to pick one, possibly the stale one, so refuse.
+    if let (Some(header), Some(_)) = (reader.tsv_header(), &cli.output) {
+        for name in ANNOTATION_COLUMNS {
+            if header.split(|&b| b == b'\t').any(|f| f == name.as_bytes()) {
+                return Err(format!(
+                    "{}: input already has a {name} column; remove the existing annotation columns before rerunning",
+                    cli.input.display()
+                )
+                .into());
+            }
+        }
+    }
 
     eprintln!("Pass 1: Building deduplication index...");
     let mut ctx = OntDedupContext::new(dedup_params, minimizer_params);
@@ -384,7 +400,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         let writer = output.writer();
         writer
             .write_all(header)
-            .and_then(|()| writer.write_all(b"\tsim_dup_exemplar\tsim_dup_group_size\n"))
+            .and_then(|()| writeln!(writer, "\t{}", ANNOTATION_COLUMNS.join("\t")))
             .map_err(output_err)?;
     }
     if let Some(out) = &mut stats_output {
