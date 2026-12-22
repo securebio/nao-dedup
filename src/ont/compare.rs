@@ -54,8 +54,8 @@ const SEED_DRIFT_FRAC: f64 = 0.04;
 /// module, and are exposed to test other settings.
 #[derive(Debug, Clone)]
 pub struct OntDedupParams {
-    /// Endpoint displacement (bases) allowed at each end at no cost; at most
-    /// `end_window_len`.
+    /// Endpoint displacement (bases) allowed at each end at no cost. Together
+    /// with `max_end_errors` it must be less than `end_window_len`.
     pub max_end_offset: usize,
     /// Strain divergence against which to protect (0 < value <= 1).
     pub protect_divergence: f64,
@@ -126,6 +126,16 @@ impl OntDedupParams {
             return Err(format!(
                 "max_end_errors is too large: {}",
                 self.max_end_errors
+            ));
+        }
+        // The displacement check looks for a cheaper alignment with up to
+        // max_end_offset + max_end_errors bases skipped for free. If that can
+        // skip the whole window, it aligns nothing at zero cost and rejects
+        // every pair whose ends differ at all.
+        if self.max_end_offset + self.max_end_errors >= self.end_window_len {
+            return Err(format!(
+                "max_end_offset + max_end_errors must be less than end_window_len ({}), got {} + {}",
+                self.end_window_len, self.max_end_offset, self.max_end_errors
             ));
         }
         // (name, value, whether zero is excluded, whether one is excluded)
@@ -834,7 +844,14 @@ mod quality_tests {
                 assert_eq!(p.validate().is_ok(), valid, "{p:?}");
             }
         }
-        for (offset, valid) in [(0, true), (END_CHECK_LEN, true), (END_CHECK_LEN + 1, false)] {
+        // Offset plus the error allowance must stay inside the window.
+        let largest = END_CHECK_LEN - MAX_END_ERRORS - 1;
+        for (offset, valid) in [
+            (0, true),
+            (largest, true),
+            (largest + 1, false),
+            (END_CHECK_LEN + 1, false),
+        ] {
             let p = OntDedupParams {
                 max_end_offset: offset,
                 ..Default::default()
@@ -1019,5 +1036,39 @@ mod quality_tests {
             ..Default::default()
         };
         assert_eq!(check(&short_window), Ok(()));
+    }
+
+    /// Regression: the displacement check must not be able to skip the
+    /// whole endpoint window for free.
+    #[test]
+    fn displacement_allowance_must_fit_inside_the_window() {
+        use crate::ont::test_util::{random_seq, substitute};
+        use rand::{SeedableRng, rngs::StdRng};
+        let with = |end_window_len, max_end_offset, max_end_errors| OntDedupParams {
+            end_window_len,
+            max_end_offset,
+            max_end_errors,
+            ..Default::default()
+        };
+        // Offset plus errors reaching the window length is rejected, which
+        // also covers an offset equal to the window with no errors.
+        for (window, offset, errors) in [(5, 2, 3), (5, 0, 5), (32, 29, 3), (32, 32, 0)] {
+            let error = with(window, offset, errors).validate().unwrap_err();
+            assert!(
+                error.contains("must be less than end_window_len"),
+                "{error}"
+            );
+        }
+        // The largest valid allowance still accepts a substitution inside
+        // the window instead of finding a free empty alignment.
+        let mut rng = StdRng::seed_from_u64(81);
+        let seq = random_seq(1000, &mut rng);
+        let mut read = seq.clone();
+        substitute(&mut read, 4);
+        for params in [with(6, 2, 3), with(32, 28, 3)] {
+            params.validate().unwrap();
+            let (start, end) = end_windows(seq.len(), &params);
+            assert_eq!(check_ends(&read, &seq[start], &seq[end], &params), Ok(()));
+        }
     }
 }

@@ -87,7 +87,8 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     stats: Option<PathBuf>,
 
-    /// Endpoint displacement (bases) allowed at each end (at most --end-window-len)
+    /// Endpoint displacement (bases) allowed at each end; plus --max-end-errors,
+    /// must be less than --end-window-len
     #[arg(long, value_name = "N", default_value_t = OntDedupParams::default().max_end_offset)]
     max_end_offset: usize,
 
