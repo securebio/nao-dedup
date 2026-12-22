@@ -36,23 +36,32 @@ struct Summary {
     identities: Vec<f64>,
 }
 
+/// Mean, minimum, 5th percentile and median of `values` (sorted in place),
+/// or None if empty.
+///
+/// Quantiles are nearest-rank, so each is an observed identity rather than
+/// an interpolation: the value at sorted index `round((n - 1) * q)`, with
+/// halves rounded up. For an even count the median is therefore the upper
+/// of the two middle values.
+fn summarize(values: &mut [f64]) -> Option<(f64, f64, f64, f64)> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(f64::total_cmp);
+    let mean = values.iter().sum::<f64>() / values.len() as f64;
+    let quantile = |q: f64| values[((values.len() - 1) as f64 * q).round() as usize];
+    Some((mean, values[0], quantile(0.05), quantile(0.5)))
+}
+
 impl Summary {
     fn report(&mut self, label: &str) {
-        let v = &mut self.identities;
-        if v.is_empty() {
-            eprintln!("  Identity to {label}: no reads besides the {label}s");
-            return;
+        let n = self.identities.len();
+        match summarize(&mut self.identities) {
+            None => eprintln!("  Identity to {label}: no reads besides the {label}s"),
+            Some((mean, min, p5, median)) => eprintln!(
+                "  Identity to {label} ({n} reads): mean {mean:.4}, min {min:.4}, 5th percentile {p5:.4}, median {median:.4}"
+            ),
         }
-        v.sort_by(f64::total_cmp);
-        let mean = v.iter().sum::<f64>() / v.len() as f64;
-        let quantile = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
-        eprintln!(
-            "  Identity to {label} ({} reads): mean {mean:.4}, min {:.4}, 5th percentile {:.4}, median {:.4}",
-            v.len(),
-            v[0],
-            quantile(0.05),
-            quantile(0.5)
-        );
     }
 }
 
@@ -161,6 +170,22 @@ impl<'a> StatsWriter<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summaries_use_nearest_rank_quantiles() {
+        assert_eq!(summarize(&mut []), None);
+        // Even count with distinct middles: the median is the upper middle.
+        let (mean, min, p5, median) = summarize(&mut [0.4, 0.1, 0.3, 0.2]).unwrap();
+        assert!((mean - 0.25).abs() < 1e-12);
+        assert_eq!((min, p5, median), (0.1, 0.1, 0.3));
+        // Odd count: the middle value; 5th percentile at index round(0.2) = 0.
+        let (_, _, p5, median) = summarize(&mut [0.9, 0.5, 0.7, 0.6, 0.8]).unwrap();
+        assert_eq!((p5, median), (0.5, 0.7));
+        // With 21 values the 5th percentile is index 1, not the minimum.
+        let mut values: Vec<f64> = (0..21).map(f64::from).collect();
+        let (_, min, p5, median) = summarize(&mut values).unwrap();
+        assert_eq!((min, p5, median), (0.0, 1.0, 10.0));
+    }
 
     #[test]
     fn identity_is_relative_to_the_longer_read() {

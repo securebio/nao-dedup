@@ -779,9 +779,18 @@ fn stats_report_similarity_to_leader_and_exemplar() {
     let (result, dir) = run_on(&input, &["--stats", "stats.tsv.gz"]);
     let result = result.success();
     let stderr = stderr_of(&result);
-    assert!(stderr.contains("Identity to leader (2 reads)"), "{stderr}");
+    // Leader identities 1 - 2/1500 and 1 - 1/1500; exemplar identities
+    // 1 - 3/1500 and 1 - 1/1500. With two values the median is the upper one.
     assert!(
-        stderr.contains("Identity to exemplar (2 reads)"),
+        stderr.contains(
+            "Identity to leader (2 reads): mean 0.9990, min 0.9987, 5th percentile 0.9987, median 0.9993"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "Identity to exemplar (2 reads): mean 0.9987, min 0.9980, 5th percentile 0.9980, median 0.9993"
+        ),
         "{stderr}"
     );
     let stats = read_maybe_gz(&dir.path().join("stats.tsv.gz"));

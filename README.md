@@ -207,8 +207,11 @@ exemplar (the read kept): `read_idx`, `read_id`, `read_len`, `mean_quality`,
 (the pair budget it fit, `NA` for leaders) and `identity_to_leader`, and for
 the exemplar `strand_to_exemplar`, `distance_to_exemplar` and
 `identity_to_exemplar`. Identity is `1 - distance / longer length`. A summary
-of identities is printed to stderr. Without `--stats`, none of this work is
-done.
+of identities (mean, minimum, 5th percentile and median over reads other than
+the leader or exemplar) is printed to stderr. Percentiles are nearest-rank
+observed values, the value at sorted index `round((n - 1) * q)`, so with an
+even count the median is the upper middle value. Without `--stats`, none of
+this work is done.
 
 #### Debug build: why comparisons were rejected
 
