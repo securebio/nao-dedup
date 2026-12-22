@@ -194,7 +194,7 @@ impl OntDedupParams {
 /// a heuristic, not a guarantee, and a rare dense indel cluster could hide a
 /// duplicate.
 pub(super) fn offsets_compatible(a: u16, b: u16, params: &OntDedupParams) -> bool {
-    let drift = (params.seed_drift_frac * f64::from(a.max(b))).ceil() as usize;
+    let drift = ceil_exact(params.seed_drift_frac * f64::from(a.max(b)));
     usize::from(a.abs_diff(b)) <= params.max_end_offset + params.max_end_errors + drift
 }
 
@@ -203,7 +203,7 @@ pub(super) fn offsets_compatible(a: u16, b: u16, params: &OntDedupParams) -> boo
 /// `a` it grows by at most one per base.
 pub(super) fn compatible_offset_range(a: u16, params: &OntDedupParams) -> (u16, u16) {
     let base = params.max_end_offset + params.max_end_errors;
-    let drift_at_a = (params.seed_drift_frac * f64::from(a)).ceil() as usize;
+    let drift_at_a = ceil_exact(params.seed_drift_frac * f64::from(a));
     let lo = usize::from(a).saturating_sub(base + drift_at_a) as u16;
     // Just above the largest b with b - a <= base + frac * b + 1.
     let estimate = (f64::from(a) + base as f64 + 1.0) / (1.0 - params.seed_drift_frac);
@@ -277,18 +277,31 @@ fn noise_variance(mu: f64, noise: f64, cv: f64) -> f64 {
 
 /// Upper cap; safe for a cheap precheck before calculating the pair budget.
 pub(crate) fn whole_read_cap(a_len: usize, b_len: usize, params: &OntDedupParams) -> usize {
-    let longer = a_len.max(b_len);
-    let cap = params.max_error_frac * longer as f64;
-    // A fraction times a length can land just below the integer it equals
-    // exactly (0.018 * 1500 is 26.999999999999996), and flooring would then
-    // lose a whole edit. Snap values within rounding error of an integer
-    // before flooring; genuinely fractional caps still round down.
-    let nearest = cap.round();
-    if (cap - nearest).abs() <= 1e-9 * nearest.max(1.0) {
-        nearest as usize
-    } else {
-        cap.floor() as usize
-    }
+    floor_exact(params.max_error_frac * a_len.max(b_len) as f64)
+}
+
+/// The integer `x` equals up to floating-point rounding error, if any.
+///
+/// A fraction times a length can land just off the integer it equals exactly
+/// (0.018 * 1500 is 26.999999999999996, 0.07 * 100 is 7.000000000000001), and
+/// flooring or ceiling would then gain or lose a whole unit. The tolerance is
+/// a few units in the last place, so genuinely fractional products such as
+/// 0.01799999999 * 1500 = 26.999999985 are left alone.
+fn near_integer(x: f64) -> Option<f64> {
+    let nearest = x.round();
+    ((x - nearest).abs() <= 4.0 * f64::EPSILON * nearest.abs().max(1.0)).then_some(nearest)
+}
+
+/// `x.floor()`, treating values within rounding error of an integer as that
+/// integer.
+fn floor_exact(x: f64) -> usize {
+    near_integer(x).unwrap_or_else(|| x.floor()) as usize
+}
+
+/// `x.ceil()`, treating values within rounding error of an integer as that
+/// integer.
+fn ceil_exact(x: f64) -> usize {
+    near_integer(x).unwrap_or_else(|| x.ceil()) as usize
 }
 
 /// None represents T=-1. Unavailable summaries get an assumed expected-error
@@ -1108,6 +1121,38 @@ mod quality_tests {
         assert_eq!(whole_read_cap(1499, 10, &with(0.018)), 26); // 26.982
         assert_eq!(whole_read_cap(1000, 1, &with(0.12)), 120);
         assert_eq!(whole_read_cap(999, 1, &with(0.12)), 119); // 119.88
+        // Just below an integer by more than rounding error: still floors.
+        assert_eq!(whole_read_cap(1500, 1, &with(0.01799999999)), 26); // 26.999999985
+        assert!(!lengths_compatible(
+            1500,
+            1473,
+            whole_read_cap(1500, 1473, &with(0.01799999999))
+        ));
+    }
+
+    /// Regression: seed drift that is an exact integer must not round up
+    /// because the product lands just above it (0.07 * 100 is
+    /// 7.000000000000001).
+    #[test]
+    fn seed_drift_is_exact_at_integer_boundaries() {
+        let params = OntDedupParams {
+            seed_drift_frac: 0.07,
+            ..Default::default()
+        };
+        assert!(0.07 * 100.0 > 7.0);
+        // Default endpoint allowances are 2 + 3; drift at offset 100 is 7.
+        let base = params.max_end_offset + params.max_end_errors;
+        assert_eq!(base, 5);
+        assert!(offsets_compatible(88, 100, &params)); // 12
+        assert!(!offsets_compatible(87, 100, &params)); // 13
+        assert!(!offsets_compatible(100, 87, &params));
+        // b = 99: drift ceil(6.93) = 7, distance 12. b = 100: distance 13.
+        assert_eq!(compatible_offset_range(87, &params).1, 99);
+        // Below a = 100 the allowance is 5 + 7.
+        assert_eq!(compatible_offset_range(100, &params).0, 88);
+        // Fractional drift still rounds up: 0.07 * 101 = 7.07 gives 8.
+        assert!(offsets_compatible(88, 101, &params)); // 13
+        assert!(!offsets_compatible(87, 101, &params)); // 14
     }
 
     /// Regression: on reads shorter than the endpoint window, the
