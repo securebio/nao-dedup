@@ -369,18 +369,20 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("Done!");
         return Ok(());
     }
-    let mut group_sizes = vec![0u32; total];
-    for idx in 0..total {
-        group_sizes[ctx.get_exemplar_index(idx)] += 1;
-    }
-    // TSV rows name their exemplar by ID, and stats compare reads with their
-    // exemplar's sequence, so collect those first.
+    // TSV rows name their exemplar by ID and carry group sizes, and stats
+    // compare reads with their exemplar's sequence, so collect those first.
+    // FASTQ output alone needs neither.
     let need_ids = tsv.is_some() && cli.output.is_some();
-    let exemplars = if need_ids || cli.stats.is_some() {
+    let (group_sizes, exemplars) = if need_ids || cli.stats.is_some() {
+        let mut group_sizes = vec![0u32; total];
+        for idx in 0..total {
+            group_sizes[ctx.get_exemplar_index(idx)] += 1;
+        }
         eprintln!("Collecting exemplars...");
-        collect_exemplars(&cli, &ctx, &group_sizes, need_ids)?
+        let exemplars = collect_exemplars(&cli, &ctx, &group_sizes, need_ids)?;
+        (group_sizes, exemplars)
     } else {
-        HashMap::new()
+        (Vec::new(), HashMap::new())
     };
 
     eprintln!("Pass 2: Writing output...");
