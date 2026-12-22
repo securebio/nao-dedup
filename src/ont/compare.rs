@@ -278,7 +278,17 @@ fn noise_variance(mu: f64, noise: f64, cv: f64) -> f64 {
 /// Upper cap; safe for a cheap precheck before calculating the pair budget.
 pub(crate) fn whole_read_cap(a_len: usize, b_len: usize, params: &OntDedupParams) -> usize {
     let longer = a_len.max(b_len);
-    (params.max_error_frac * longer as f64).floor() as usize
+    let cap = params.max_error_frac * longer as f64;
+    // A fraction times a length can land just below the integer it equals
+    // exactly (0.018 * 1500 is 26.999999999999996), and flooring would then
+    // lose a whole edit. Snap values within rounding error of an integer
+    // before flooring; genuinely fractional caps still round down.
+    let nearest = cap.round();
+    if (cap - nearest).abs() <= 1e-9 * nearest.max(1.0) {
+        nearest as usize
+    } else {
+        cap.floor() as usize
+    }
 }
 
 /// None represents T=-1. Unavailable summaries get an assumed expected-error
@@ -465,7 +475,13 @@ pub(crate) fn whole_read_matches(a: &[u8], b: &[u8], budget: usize) -> bool {
 /// cheapest, so such ends may be rejected despite matching, or accepted
 /// despite a displacement within the repeat.
 fn check_end_window(a: &[u8], b: &[u8], params: &OntDedupParams) -> Result<(), EndRejection> {
-    let (m, max_errors) = (params.max_end_offset, params.max_end_errors);
+    let max_errors = params.max_end_errors;
+    // Windows are clipped to short reads, so validation against
+    // end_window_len alone can't stop a free skip from covering a whole
+    // window, which would align nothing at zero cost. Keep at least one base
+    // of each actual window aligned.
+    let limit = a.len().min(b.len()).saturating_sub(1);
+    let m = params.max_end_offset.min(limit);
     let Some(within) = anchored_end_cost(a, b, m, max_errors as u32) else {
         return Err(EndRejection::TooManyErrors);
     };
@@ -477,7 +493,8 @@ fn check_end_window(a: &[u8], b: &[u8], params: &OntDedupParams) -> Result<(), E
     // for with errors. (Paid skips beyond that radius are still possible; in
     // tandem repeats they can find a cheaper alignment, which is part of the
     // documented ambiguity of low-complexity ends.)
-    let wider = anchored_end_cost(a, b, m + max_errors, within).unwrap_or(within);
+    let wider_skip = (params.max_end_offset + max_errors).min(limit);
+    let wider = anchored_end_cost(a, b, wider_skip, within).unwrap_or(within);
     if within <= wider {
         Ok(())
     } else {
@@ -1069,6 +1086,53 @@ mod quality_tests {
             params.validate().unwrap();
             let (start, end) = end_windows(seq.len(), &params);
             assert_eq!(check_ends(&read, &seq[start], &seq[end], &params), Ok(()));
+        }
+    }
+
+    /// Regression: a cap that is exactly an integer must not lose an edit to
+    /// floating-point rounding; fractional caps still round down.
+    #[test]
+    fn whole_read_cap_is_exact_at_integer_boundaries() {
+        let with = |max_error_frac| OntDedupParams {
+            max_error_frac,
+            ..Default::default()
+        };
+        // 0.018 * 1500 evaluates to 26.999999999999996.
+        assert!(0.018 * 1500.0 < 27.0);
+        assert_eq!(whole_read_cap(1500, 1473, &with(0.018)), 27);
+        assert!(lengths_compatible(
+            1500,
+            1473,
+            whole_read_cap(1500, 1473, &with(0.018))
+        ));
+        assert_eq!(whole_read_cap(1499, 10, &with(0.018)), 26); // 26.982
+        assert_eq!(whole_read_cap(1000, 1, &with(0.12)), 120);
+        assert_eq!(whole_read_cap(999, 1, &with(0.12)), 119); // 119.88
+    }
+
+    /// Regression: on reads shorter than the endpoint window, the
+    /// displacement check must still align part of the clipped window.
+    #[test]
+    fn displacement_check_keeps_overlap_in_clipped_windows() {
+        use crate::ont::test_util::{random_seq, substitute};
+        use rand::{SeedableRng, rngs::StdRng};
+        let mut rng = StdRng::seed_from_u64(3);
+        let seq = random_seq(20, &mut rng);
+        let mut read = seq.clone();
+        substitute(&mut read, 10);
+        // Valid against the 32-base window, but 2 + 18 covers a 20-base read.
+        for max_end_errors in [17, 18, 25] {
+            let params = OntDedupParams {
+                max_end_errors,
+                ..Default::default()
+            };
+            params.validate().unwrap();
+            let (start, end) = end_windows(seq.len(), &params);
+            assert_eq!(
+                check_ends(&read, &seq[start], &seq[end], &params),
+                Ok(()),
+                "max_end_errors={max_end_errors}"
+            );
         }
     }
 }
