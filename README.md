@@ -104,29 +104,39 @@ share both endpoints and match within an indel-aware edit budget. Opposite
 strands match by default. Read ends should be fragment ends, so trim adapters,
 barcodes and primers first. See [docs/ont-design.md](docs/ont-design.md).
 
+The interface follows the Illumina similarity tool used by the pipeline,
+`mark_duplicates_similarity`: input and output are named (`-i/--input`,
+`-o/--output`), input is a TSV by default, and the output adds the same
+`sim_dup_exemplar` and `sim_dup_group_size` columns. Keeping them in line lets
+the ONT and short-read pipeline steps call their tools the same way. FASTQ
+input is opt-in with `--fastq`.
+
 ```bash
 cargo build --release --bin dedup_ont_fastq
-./target/release/dedup_ont_fastq input.fastq.gz output.fastq.gz \
+# TSV (default): every row, annotated with its exemplar
+./target/release/dedup_ont_fastq -i hits.tsv.gz -o hits_dedup.tsv.gz
+# FASTQ: exemplar reads only
+./target/release/dedup_ont_fastq --fastq -i input.fastq.gz -o output.fastq.gz \
   --assignments assignments.tsv
 ```
 
 ### Command-line reference
 
-Run `dedup_ont_fastq --help` for the same list. At least one of OUTPUT,
+Run `dedup_ont_fastq --help` for the same list. At least one of `--output`,
 `--assignments` or `--stats` is required.
 
 **Input and output**
 
 | Argument | Default | Description |
 |---|---|---|
-| `INPUT` | required | Input reads: FASTQ, or a TSV with `--tsv`. Plain or gzip, detected by content. `-` reads stdin. |
-| `OUTPUT` | none | Output file, gzip-compressed if it ends in `.gz`. FASTQ input writes one exemplar per group; TSV input writes every row with `sim_dup_exemplar` and `sim_dup_group_size` appended. |
+| `--input PATH` (`-i`) | required | Input reads: a TSV, or FASTQ with `--fastq`. Plain or gzip, detected by content. `-` reads stdin. |
+| `--output PATH` (`-o`) | none | Output file, gzip-compressed if it ends in `.gz`. TSV input writes every row with `sim_dup_exemplar` and `sim_dup_group_size` appended; FASTQ input writes one exemplar per group. |
 | `--assignments PATH` | none | Write `read_idx`/`exemplar_idx` for every read, using 0-based input positions. |
 | `--stats PATH` | none | Write per-read similarity to the leader and exemplar (see [Stats output](#stats-output)). Gzip if it ends in `.gz`. |
-| `--tsv` | off | Read a tab-separated table with a header row instead of FASTQ (see [TSV input](#tsv-input)). |
-| `--id-column NAME` | `seq_id` | TSV column holding the read ID. Requires `--tsv`. |
-| `--seq-column NAME` | `query_seq` | TSV column holding the read sequence. Requires `--tsv`. |
-| `--qual-column NAME` | `query_qual` | TSV column holding the Phred+33 quality string, which may be empty. Requires `--tsv`. |
+| `--fastq` | off | Read FASTQ instead of the default TSV (see [TSV input](#tsv-input)). |
+| `--id-column NAME` | `seq_id` | TSV column holding the read ID. Not with `--fastq`. |
+| `--seq-column NAME` | `query_seq` | TSV column holding the read sequence. Not with `--fastq`. |
+| `--qual-column NAME` | `query_qual` | TSV column holding the Phred+33 quality string, which may be empty. Not with `--fastq`. |
 
 **Matching**
 
@@ -164,21 +174,21 @@ tuned values; see the constants at the top of `src/ont/compare.rs` and
 
 ### Input and output details
 
-- **INPUT** streams directly into clustering. OUTPUT and `--stats` reread it,
-  so INPUT must then be a regular file. Streams (including `-` for stdin and
-  named pipes) require `--assignments` alone; invalid combinations are
-  rejected before input is read.
-- **OUTPUT** for FASTQ input preserves record text except for normalizing
+- **`--input`** streams directly into clustering. `--output` and `--stats`
+  reread it, so it must then be a regular file. Streams (including `-` for
+  stdin and named pipes) require `--assignments` alone; invalid combinations
+  are rejected before input is read.
+- **`--output`** for FASTQ input preserves record text except for normalizing
   line endings to `\n`. Plain output can go to `/dev/stdout` for a parallel
   compressor.
 
 #### TSV input
 
-`--tsv` reads a tab-separated table with a header row, as produced by the
-viral identification workflow. Reads come from the `seq_id`, `query_seq` and
+By default, input is a tab-separated table with a header row, as produced by
+the viral identification workflow. Reads come from the `seq_id`, `query_seq` and
 `query_qual` columns (rename with `--id-column`, `--seq-column` and
 `--qual-column`); other columns are carried through. An empty quality uses
-`--assumed-error-rate`. OUTPUT then contains every input row, with two
+`--assumed-error-rate`. `--output` then contains every input row, with two
 columns appended as in the short-read `mark_duplicates_similarity` tool:
 `sim_dup_exemplar` (the exemplar's ID) and `sim_dup_group_size` (the group's
 read count on the exemplar's row, `NA` on other rows).
@@ -205,7 +215,7 @@ this code.
 
 ```bash
 cargo build --release --features debug-log --bin dedup_ont_fastq
-./target/release/dedup_ont_fastq input.fastq.gz --assignments a.tsv \
+./target/release/dedup_ont_fastq -i hits.tsv.gz --assignments a.tsv \
   --debug-log debug.tsv
 ```
 
@@ -231,7 +241,7 @@ A read is compared only with leaders that share seeds at both ends, so a
 For a single pass from plain or gzip stdin, write assignments only:
 
 ```bash
-cat input.fastq.gz | ./target/release/dedup_ont_fastq - --assignments assignments.tsv
+cat hits.tsv.gz | ./target/release/dedup_ont_fastq -i - --assignments assignments.tsv
 ```
 
 The CLI targets Unix-like systems. For use from Rust, see

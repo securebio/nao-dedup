@@ -1,7 +1,15 @@
-//! Deduplicate single-end ONT reads from FASTQ or TSV.
+//! Deduplicate single-end ONT reads from TSV or FASTQ.
 //!
-//! Stream reads into clusters, then optionally reread to write exemplar
-//! records (FASTQ) or every row annotated with its exemplar (TSV).
+//! Stream reads into clusters, then optionally reread to write every row
+//! annotated with its exemplar (TSV) or exemplar records only (FASTQ).
+//!
+//! The interface follows the Illumina similarity tool,
+//! `mark_duplicates_similarity`, which the pipeline runs on the same kind of
+//! table: named `-i/--input` and `-o/--output` instead of positional paths,
+//! TSV input by default, and the same `sim_dup_exemplar` and
+//! `sim_dup_group_size` output columns. Keeping the two in line lets the ONT
+//! and short-read pipeline steps call their tools the same way. FASTQ input,
+//! which the Illumina similarity tool lacks, is opt-in with `--fastq`.
 
 mod input;
 mod output;
@@ -19,17 +27,21 @@ use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(name = "dedup_ont_fastq")]
-#[command(about = "Deduplicate single-end ONT reads (FASTQ or TSV)", long_about = None)]
+#[command(about = "Deduplicate single-end ONT reads (TSV, or FASTQ with --fastq)", long_about = None)]
 struct Cli {
-    /// Input FASTQ, or TSV with --tsv (plain or gzip), or - for stdin. OUTPUT
-    /// and --stats require a regular file; streams require --assignments alone
-    #[arg(value_name = "INPUT")]
+    // -i/--input and -o/--output are named, not positional, to match the
+    // Illumina similarity tool (mark_duplicates_similarity); see the module
+    // docs.
+    /// Input TSV, or FASTQ with --fastq (plain or gzip), or - for stdin.
+    /// --output and --stats require a regular file; streams require
+    /// --assignments alone
+    #[arg(short, long, value_name = "PATH")]
     input: PathBuf,
 
-    /// Output file; gzip-compressed if it ends in .gz. FASTQ input writes
-    /// exemplars only; TSV input writes every row plus sim_dup_exemplar and
-    /// sim_dup_group_size columns. Optional with --assignments or --stats
-    #[arg(value_name = "OUTPUT")]
+    /// Output file; gzip-compressed if it ends in .gz. TSV input writes every
+    /// row plus sim_dup_exemplar and sim_dup_group_size columns; FASTQ input
+    /// writes exemplars only. Optional with --assignments or --stats
+    #[arg(short, long, value_name = "PATH")]
     output: Option<PathBuf>,
 
     /// Write each read's exemplar as TSV (read_idx, exemplar_idx;
@@ -37,12 +49,18 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     assignments: Option<PathBuf>,
 
-    /// Read a tab-separated table with a header row instead of FASTQ
+    /// Read FASTQ instead of the default TSV. TSV is the default to match the
+    /// Illumina similarity tool, which reads only TSV
     #[arg(long)]
-    tsv: bool,
+    fastq: bool,
 
     /// TSV column holding the read ID
-    #[arg(long, value_name = "NAME", default_value = "seq_id", requires = "tsv")]
+    #[arg(
+        long,
+        value_name = "NAME",
+        default_value = "seq_id",
+        conflicts_with = "fastq"
+    )]
     id_column: String,
 
     /// TSV column holding the read sequence
@@ -50,7 +68,7 @@ struct Cli {
         long,
         value_name = "NAME",
         default_value = "query_seq",
-        requires = "tsv"
+        conflicts_with = "fastq"
     )]
     seq_column: String,
 
@@ -59,13 +77,13 @@ struct Cli {
         long,
         value_name = "NAME",
         default_value = "query_qual",
-        requires = "tsv"
+        conflicts_with = "fastq"
     )]
     qual_column: String,
 
     /// Write per-read statistics as TSV (gzip if it ends in .gz): each read's
     /// cluster, leader and exemplar, and its edit distance and identity to
-    /// both. Requires a regular file INPUT
+    /// both. Requires a regular file --input
     #[arg(long, value_name = "PATH")]
     stats: Option<PathBuf>,
 
@@ -137,7 +155,7 @@ struct Cli {
 
 impl Cli {
     fn tsv_columns(&self) -> Option<TsvColumns> {
-        self.tsv.then(|| TsvColumns {
+        (!self.fastq).then(|| TsvColumns {
             id: self.id_column.clone(),
             seq: self.seq_column.clone(),
             qual: self.qual_column.clone(),
@@ -230,10 +248,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let minimizer_params = OntMinimizerParams::new(cli.kmer_len, cli.window_len, cli.num_windows)?;
     let rereads = cli.output.is_some() || cli.stats.is_some();
     if cli.input == Path::new("-") && (rereads || cli.assignments.is_none()) {
-        return Err("stdin requires --assignments without OUTPUT or --stats".into());
+        return Err("stdin requires --assignments without --output or --stats".into());
     }
     if !rereads && cli.assignments.is_none() {
-        return Err("provide OUTPUT, --assignments or --stats".into());
+        return Err("provide --output, --assignments or --stats".into());
     }
     // `-` means stdin only; write outputs to a path such as /dev/stdout.
     #[cfg(feature = "debug-log")]
@@ -248,7 +266,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|e| with_path(e, &cli.input))?
             .is_file()
     {
-        return Err(format!("{}: OUTPUT and --stats require a regular file input; use --assignments alone for streams", cli.input.display()).into());
+        return Err(format!("{}: --output and --stats require a regular file input; use --assignments alone for streams", cli.input.display()).into());
     }
     check_distinct_paths(&cli)?;
     let tsv = cli.tsv_columns();

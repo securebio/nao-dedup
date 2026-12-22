@@ -38,6 +38,13 @@ fn fastq(records: &[(&str, &str, char)]) -> String {
         .collect()
 }
 
+/// The CLI reading FASTQ; TSV is its default input.
+fn fastq_cli() -> Command {
+    let mut cmd = Command::cargo_bin("dedup_ont_fastq").unwrap();
+    cmd.arg("--fastq");
+    cmd
+}
+
 fn read_maybe_gz(path: &Path) -> String {
     let bytes = fs::read(path).unwrap();
     if bytes.starts_with(&[0x1f, 0x8b]) {
@@ -70,9 +77,10 @@ fn deduplicates_gzipped_fastq_and_writes_assignments() {
     );
     fs::write(&in_path, gzip(input.as_bytes())).unwrap();
 
-    Command::cargo_bin("dedup_ont_fastq")
-        .unwrap()
+    fastq_cli()
+        .arg("-i")
         .arg(&in_path)
+        .arg("-o")
         .arg(&out_path)
         .arg("--assignments")
         .arg(&assign_path)
@@ -97,9 +105,10 @@ fn no_rc_keeps_opposite_strands_apart_and_plain_output() {
     let (in_path, out_path) = (dir.path().join("in.fastq"), dir.path().join("out.fastq"));
     fs::write(&in_path, input).unwrap();
 
-    Command::cargo_bin("dedup_ont_fastq")
-        .unwrap()
+    fastq_cli()
+        .arg("-i")
         .arg(&in_path)
+        .arg("-o")
         .arg(&out_path)
         .arg("--no-rc")
         .assert()
@@ -111,10 +120,11 @@ fn run_on(input: &str, extra: &[&str]) -> (assert_cmd::assert::Assert, TempDir) 
     let dir = TempDir::new().unwrap();
     let in_path = dir.path().join("in.fastq");
     fs::write(&in_path, input).unwrap();
-    let assert = Command::cargo_bin("dedup_ont_fastq")
-        .unwrap()
+    let assert = fastq_cli()
         .current_dir(dir.path())
+        .arg("-i")
         .arg(&in_path)
+        .arg("-o")
         .arg(dir.path().join("out.fastq"))
         .args(extra)
         .assert();
@@ -161,9 +171,10 @@ fn gz_output_is_compressed() {
     let dir = TempDir::new().unwrap();
     let (in_path, out_path) = (dir.path().join("in.fastq"), dir.path().join("out.fastq.gz"));
     fs::write(&in_path, fastq(&[("r0", &random_seq(500, &mut rng), '5')])).unwrap();
-    Command::cargo_bin("dedup_ont_fastq")
-        .unwrap()
+    fastq_cli()
+        .arg("-i")
         .arg(&in_path)
+        .arg("-o")
         .arg(&out_path)
         .assert()
         .success();
@@ -208,26 +219,17 @@ fn rejects_outputs_that_overwrite_the_input() {
     let in_path = dir.path().join("in.fastq");
     fs::write(&in_path, "@r0\nACGT\n+\nIIII\n").unwrap();
     let out_path = dir.path().join("out.fastq");
-    for args in [
-        vec![in_path.clone(), in_path.clone()],
-        vec![
-            in_path.clone(),
-            out_path.clone(),
-            "--assignments".into(),
-            in_path.clone(),
-        ],
-        vec![
-            in_path.clone(),
-            out_path.clone(),
-            "--assignments".into(),
-            out_path.clone(),
-        ],
+    for (output, assignments) in [
+        (in_path.clone(), None),
+        (out_path.clone(), Some(in_path.clone())),
+        (out_path.clone(), Some(out_path.clone())),
     ] {
-        Command::cargo_bin("dedup_ont_fastq")
-            .unwrap()
-            .args(&args)
-            .assert()
-            .failure();
+        let mut cmd = fastq_cli();
+        cmd.arg("-i").arg(&in_path).arg("-o").arg(&output);
+        if let Some(assignments) = assignments {
+            cmd.arg("--assignments").arg(assignments);
+        }
+        cmd.assert().failure();
     }
     assert_eq!(
         fs::read_to_string(&in_path).unwrap(),
@@ -242,10 +244,10 @@ fn plain_output_can_go_to_stdout() {
     let dir = TempDir::new().unwrap();
     let in_path = dir.path().join("in.fastq");
     fs::write(&in_path, fastq(&[("r0", &seq, '5'), ("r1", &seq, '5')])).unwrap();
-    let output = Command::cargo_bin("dedup_ont_fastq")
-        .unwrap()
+    let output = fastq_cli()
+        .arg("-i")
         .arg(&in_path)
-        .arg("/dev/stdout")
+        .args(["-o", "/dev/stdout"])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -259,9 +261,10 @@ fn rejects_output_hard_linked_to_input() {
     fs::write(&in_path, "@r0\nACGT\n+\nIIII\n").unwrap();
     let link = dir.path().join("link.fastq");
     fs::hard_link(&in_path, &link).unwrap();
-    Command::cargo_bin("dedup_ont_fastq")
-        .unwrap()
+    fastq_cli()
+        .arg("-i")
         .arg(&in_path)
+        .arg("-o")
         .arg(&link)
         .assert()
         .failure();
@@ -287,9 +290,10 @@ fn detects_gzip_by_content_and_respects_endpoint_tolerance() {
     fs::write(&in_path, gzip(input.as_bytes())).unwrap();
     let count = |extra: &[&str]| {
         let out = dir.path().join("out.fastq");
-        Command::cargo_bin("dedup_ont_fastq")
-            .unwrap()
+        fastq_cli()
+            .arg("-i")
             .arg(&in_path)
+            .arg("-o")
             .arg(&out)
             .args(extra)
             .assert()
@@ -324,9 +328,10 @@ fn rejects_aliased_new_outputs_and_shared_streams() {
         ("/dev/stdout".into(), "/proc/self/fd/1".into()),
     ];
     for (out, assignments) in cases {
-        Command::cargo_bin("dedup_ont_fastq")
-            .unwrap()
+        fastq_cli()
+            .arg("-i")
             .arg(&in_path)
+            .arg("-o")
             .arg(&out)
             .arg("--assignments")
             .arg(&assignments)
@@ -338,9 +343,10 @@ fn rejects_aliased_new_outputs_and_shared_streams() {
 #[test]
 fn unreadable_input_error_names_the_path() {
     let dir = TempDir::new().unwrap();
-    let assert = Command::cargo_bin("dedup_ont_fastq")
-        .unwrap()
+    let assert = fastq_cli()
+        .arg("-i")
         .arg(dir.path())
+        .arg("-o")
         .arg(dir.path().join("out.fastq"))
         .assert()
         .failure();
@@ -426,8 +432,11 @@ fn assignments_only_streams_files_and_plain_or_gzip_stdin() {
             (Path::new("/dev/stdin"), Some(compressed.as_slice())),
         ] {
             let assignments = dir.path().join("assign.tsv");
-            let mut cmd = Command::cargo_bin("dedup_ont_fastq").unwrap();
-            cmd.arg(source).arg("--assignments").arg(&assignments);
+            let mut cmd = fastq_cli();
+            cmd.arg("-i")
+                .arg(source)
+                .arg("--assignments")
+                .arg(&assignments);
             if let Some(payload) = payload {
                 cmd.write_stdin(payload);
             }
@@ -446,12 +455,13 @@ fn rejects_stdin_with_fastq_output_before_reading_and_requires_a_result() {
     let dir = TempDir::new().unwrap();
     let output = dir.path().join("out.fastq");
     for (source, message) in [
-        ("-", "stdin requires --assignments without OUTPUT"),
+        ("-", "stdin requires --assignments without --output"),
         ("/dev/stdin", "regular file"),
     ] {
-        Command::cargo_bin("dedup_ont_fastq")
-            .unwrap()
+        fastq_cli()
+            .arg("-i")
             .arg(source)
+            .arg("-o")
             .arg(&output)
             .write_stdin("malformed input")
             .assert()
@@ -460,9 +470,8 @@ fn rejects_stdin_with_fastq_output_before_reading_and_requires_a_result() {
             .stderr(predicates::str::contains("--assignments"));
     }
     assert!(!output.exists());
-    Command::cargo_bin("dedup_ont_fastq")
-        .unwrap()
-        .arg("-")
+    fastq_cli()
+        .args(["-i", "-"])
         .write_stdin("malformed input")
         .assert()
         .failure()
@@ -477,7 +486,7 @@ fn rejects_assignments_that_overwrite_redirected_stdin() {
     fs::write(&input, contents).unwrap();
     for source in ["-", "/dev/stdin"] {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_dedup_ont_fastq"))
-            .arg(source)
+            .args(["--fastq", "-i", source])
             .arg("--assignments")
             .arg(&input)
             .stdin(File::open(&input).unwrap())
@@ -514,9 +523,13 @@ fn tsv_input_annotates_every_row_with_its_exemplar() {
     let (in_path, out_path) = (dir.path().join("in.tsv.gz"), dir.path().join("out.tsv.gz"));
     fs::write(&in_path, gzip(input.as_bytes())).unwrap();
 
+    // TSV is the default input, as for the Illumina similarity tool.
     Command::cargo_bin("dedup_ont_fastq")
         .unwrap()
-        .args(["--tsv".as_ref(), in_path.as_os_str(), out_path.as_os_str()])
+        .arg("-i")
+        .arg(&in_path)
+        .arg("-o")
+        .arg(&out_path)
         .assert()
         .success();
 
@@ -544,10 +557,11 @@ fn tsv_columns_are_configurable_and_qualities_may_be_empty() {
     let (in_path, assign_path) = (dir.path().join("in.tsv"), dir.path().join("a.tsv"));
     fs::write(&in_path, input).unwrap();
     let mut cmd = Command::cargo_bin("dedup_ont_fastq").unwrap();
-    cmd.arg(&in_path)
+    cmd.arg("--input")
+        .arg(&in_path)
         .arg("--assignments")
         .arg(&assign_path)
-        .args(["--tsv", "--id-column", "name", "--seq-column", "read"]);
+        .args(["--id-column", "name", "--seq-column", "read"]);
     // The quality column still has its default name, which is missing.
     let result = cmd.assert().failure();
     assert!(stderr_of(&result).contains("missing column 'query_qual'"));
@@ -559,13 +573,45 @@ fn tsv_columns_are_configurable_and_qualities_may_be_empty() {
 }
 
 #[test]
-fn tsv_column_flags_require_tsv() {
-    let result = Command::cargo_bin("dedup_ont_fastq")
-        .unwrap()
-        .args(["in.fastq", "--assignments", "a.tsv", "--seq-column", "s"])
+fn tsv_column_flags_conflict_with_fastq() {
+    let result = fastq_cli()
+        .args([
+            "-i",
+            "in.fastq",
+            "--assignments",
+            "a.tsv",
+            "--seq-column",
+            "s",
+        ])
         .assert()
         .failure();
-    assert!(stderr_of(&result).contains("--tsv"));
+    assert!(stderr_of(&result).contains("cannot be used with"));
+}
+
+#[test]
+fn input_is_named_and_tsv_by_default() {
+    let dir = TempDir::new().unwrap();
+    let in_path = dir.path().join("in.fastq");
+    fs::write(&in_path, "@r0\nACGT\n+\nIIII\n").unwrap();
+    let run = |args: &[&str], fastq: bool| {
+        let mut cmd = if fastq {
+            fastq_cli()
+        } else {
+            Command::cargo_bin("dedup_ont_fastq").unwrap()
+        };
+        cmd.args(args)
+            .arg(&in_path)
+            .args(["--assignments", "a.tsv"])
+            .current_dir(dir.path())
+            .assert()
+    };
+    // A positional path is no longer accepted.
+    run(&[], true).failure();
+    // FASTQ read as the default TSV has no matching header.
+    let result = run(&["-i"], false).failure();
+    assert!(stderr_of(&result).contains("missing column 'seq_id'"));
+    run(&["-i"], true).success();
+    run(&["--input"], true).success();
 }
 
 #[cfg(feature = "debug-log")]
@@ -702,9 +748,8 @@ fn stats_report_similarity_to_leader_and_exemplar() {
 
 #[test]
 fn stats_alone_need_a_regular_file() {
-    let mut cmd = Command::cargo_bin("dedup_ont_fastq").unwrap();
-    let result = cmd
-        .args(["-", "--stats", "stats.tsv"])
+    let result = fastq_cli()
+        .args(["-i", "-", "--stats", "stats.tsv"])
         .write_stdin("")
         .assert()
         .failure();
