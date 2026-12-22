@@ -169,7 +169,8 @@ impl Cli {
 /// any kind (including /dev/stdout or a pipe) are compared by device and
 /// inode, which catches symlinks, hard links, and two outputs sharing one
 /// stream. Outputs that don't exist yet are compared by path, with their
-/// parent directory resolved.
+/// parent directory resolved. A dangling symlink is followed to the path it
+/// would create, since writing through it creates its target.
 fn check_distinct_paths(cli: &Cli) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
 
@@ -182,13 +183,29 @@ fn check_distinct_paths(cli: &Cli) -> io::Result<()> {
         match std::fs::metadata(path) {
             Ok(m) => Ok(Identity::Existing(m.dev(), m.ino())),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let parent = match path.parent() {
-                    Some(p) if !p.as_os_str().is_empty() => p,
-                    _ => Path::new("."),
+                let parent_of = |p: &Path| match p.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+                    _ => PathBuf::from("."),
                 };
-                let parent = parent.canonicalize().map_err(|e| with_path(e, parent))?;
+                // Follow dangling symlinks to the file a write would create.
+                let mut target = path.to_path_buf();
+                let mut hops = 0;
+                while std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_symlink()) {
+                    hops += 1;
+                    if hops > 40 {
+                        return Err(with_path(
+                            io::Error::other("too many levels of symbolic links"),
+                            path,
+                        ));
+                    }
+                    let link = std::fs::read_link(&target).map_err(|e| with_path(e, &target))?;
+                    // Relative link targets are relative to the link's directory.
+                    target = parent_of(&target).join(link);
+                }
+                let parent = parent_of(&target);
+                let parent = parent.canonicalize().map_err(|e| with_path(e, &parent))?;
                 Ok(Identity::New(
-                    parent.join(path.file_name().unwrap_or_default()),
+                    parent.join(target.file_name().unwrap_or_default()),
                 ))
             }
             Err(e) => Err(with_path(e, path)),

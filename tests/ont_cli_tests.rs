@@ -341,6 +341,54 @@ fn rejects_aliased_new_outputs_and_shared_streams() {
 }
 
 #[test]
+fn rejects_dangling_symlink_to_another_output() {
+    let dir = TempDir::new().unwrap();
+    let in_path = dir.path().join("in.fastq");
+    fs::write(&in_path, "@r0\nACGT\n+\nIIII\n").unwrap();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    // Dangling links to the new output file: absolute, relative to the
+    // link's own directory, and through a second link.
+    let out = dir.path().join("results.fastq");
+    let links = [
+        (dir.path().join("abs.tsv"), out.clone()),
+        (dir.path().join("sub/rel.tsv"), "../results.fastq".into()),
+        (dir.path().join("chain.tsv"), dir.path().join("abs.tsv")),
+    ];
+    for (link, target) in &links {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+    for (link, _) in &links {
+        let result = fastq_cli()
+            .arg("-i")
+            .arg(&in_path)
+            .arg("-o")
+            .arg(&out)
+            .arg("--assignments")
+            .arg(link)
+            .assert()
+            .failure();
+        assert!(
+            stderr_of(&result).contains("must be different files"),
+            "{link:?}"
+        );
+        assert!(!out.exists());
+    }
+    // A dangling link to an unrelated path is still a usable output.
+    let other = dir.path().join("other.tsv");
+    std::os::unix::fs::symlink(dir.path().join("elsewhere.tsv"), &other).unwrap();
+    fastq_cli()
+        .arg("-i")
+        .arg(&in_path)
+        .arg("-o")
+        .arg(&out)
+        .arg("--assignments")
+        .arg(&other)
+        .assert()
+        .success();
+    assert!(dir.path().join("elsewhere.tsv").exists());
+}
+
+#[test]
 fn unreadable_input_error_names_the_path() {
     let dir = TempDir::new().unwrap();
     let assert = fastq_cli()
