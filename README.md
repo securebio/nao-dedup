@@ -110,55 +110,91 @@ cargo build --release --bin dedup_ont_fastq
   --assignments assignments.tsv
 ```
 
-- **INPUT** accepts plain or gzip FASTQ, detected by content. Reads stream
-  directly into clustering.
-- **OUTPUT** contains one exemplar per group, preserving record text except
-  for normalizing line endings to `\n`. A `.gz` suffix enables gzip compression;
-  plain output can go to `/dev/stdout` for a parallel compressor.
-  Writing FASTQ requires a second pass, so INPUT must be a regular file.
-  Streams (including `-` for stdin and named pipes) require `--assignments`
-  without OUTPUT; invalid combinations are rejected before input is read.
-- **`--assignments PATH`** writes `read_idx`/`exemplar_idx` for every read
-  using 0-based input positions. OUTPUT is optional with this flag.
-- **`--tsv`** reads a tab-separated table with a header row instead of FASTQ,
-  as produced by the viral identification workflow. Reads come from the
-  `seq_id`, `query_seq` and `query_qual` columns (rename with `--id-column`,
-  `--seq-column` and `--qual-column`); other columns are carried through. An
-  empty quality uses `--assumed-error-rate`. OUTPUT then contains every input
-  row, with two columns appended as in the short-read
-  `mark_duplicates_similarity` tool: `sim_dup_exemplar` (the exemplar's ID)
-  and `sim_dup_group_size` (the group's read count on the exemplar's row,
-  `NA` on other rows).
-- **`--stats PATH`** writes one TSV row per read describing its cluster and
-  how similar it is to the cluster's leader (the read it was compared with)
-  and exemplar (the read kept): `read_idx`, `read_id`, `read_len`,
-  `mean_quality`, `cluster_size`, `leader_idx`, `exemplar_idx`, then for the
-  leader `strand_to_leader`, `distance_to_leader` (edit distance),
-  `budget_to_leader` (the pair budget it fit, `NA` for leaders) and
-  `identity_to_leader`, and for the exemplar `strand_to_exemplar`,
-  `distance_to_exemplar` and `identity_to_exemplar`. Identity is
-  `1 - distance / longer length`. A summary of identities is printed to
-  stderr. Like OUTPUT, this rereads INPUT, so INPUT must be a regular file.
-- **`--protect-divergence`** sets the strain divergence against which to
-  protect (default 0.015, or 1.5%). Each pair gets a cutoff based on expected
-  sequencing noise and this divergence. Short or noisy reads can remain
-  unmerged when the evidence is insufficient. Lower values protect closer
-  strains and make merging stricter, keeping more duplicates; higher values
-  merge more.
-- **`--no-rc`** restricts matching to the same orientation.
-- **Expert flags:** `--max-end-offset` sets endpoint tolerance (default 2
-  bases, at most `--end-window-len`). `--assumed-error-rate` sets per-base noise for empty or exactly
-  constant qualities (default 0.01); the quality scale and floor do not apply
-  to these reads. The CLI reports affected reads and comparisons.
-- **Tuning flags** expose every other matching constant so other settings
-  can be tested; the defaults are the tuned values and their rationale is
-  documented at the constants in `src/ont/compare.rs`:
-  `--end-window-len` (32), `--max-end-errors` (3), `--max-error-frac` (0.12),
-  `--quality-calibration` (1.2), `--quality-error-floor` (0.002),
-  `--pair-distance-cv` (0.25), `--pair-tail-probability` (0.05),
-  `--seed-drift-frac` (0.04), and seeding's `--kmer-len` (15),
-  `--window-len` (32) and `--num-windows` (8). They appear under "Tuning" in
-  `--help`.
+### Command-line reference
+
+Run `dedup_ont_fastq --help` for the same list. At least one of OUTPUT,
+`--assignments` or `--stats` is required.
+
+**Input and output**
+
+| Argument | Default | Description |
+|---|---|---|
+| `INPUT` | required | Input reads: FASTQ, or a TSV with `--tsv`. Plain or gzip, detected by content. `-` reads stdin. |
+| `OUTPUT` | none | Output file, gzip-compressed if it ends in `.gz`. FASTQ input writes one exemplar per group; TSV input writes every row with `sim_dup_exemplar` and `sim_dup_group_size` appended. |
+| `--assignments PATH` | none | Write `read_idx`/`exemplar_idx` for every read, using 0-based input positions. |
+| `--stats PATH` | none | Write per-read similarity to the leader and exemplar (see [Stats output](#stats-output)). Gzip if it ends in `.gz`. |
+| `--tsv` | off | Read a tab-separated table with a header row instead of FASTQ (see [TSV input](#tsv-input)). |
+| `--id-column NAME` | `seq_id` | TSV column holding the read ID. Requires `--tsv`. |
+| `--seq-column NAME` | `query_seq` | TSV column holding the read sequence. Requires `--tsv`. |
+| `--qual-column NAME` | `query_qual` | TSV column holding the Phred+33 quality string, which may be empty. Requires `--tsv`. |
+
+**Matching**
+
+| Argument | Default | Description |
+|---|---|---|
+| `--protect-divergence FRAC` | 0.015 | Strain divergence against which to protect. Each pair gets a cutoff based on expected sequencing noise and this divergence; short or noisy reads can remain unmerged when the evidence is insufficient. Lower values protect closer strains and merge less; higher values merge more. Greater than 0, at most 1. |
+| `--no-rc` | off | Only match reads in the same orientation (for directional libraries). |
+| `--max-end-offset N` | 2 | Endpoint displacement (bases) allowed at each end at no cost. At most `--end-window-len`. |
+| `--assumed-error-rate FRAC` | 0.01 | Per-base noise for reads with empty or exactly constant qualities; the quality calibration and floor do not apply to these reads. The CLI reports how many reads and comparisons used it. |
+
+**Tuning.** These expose the remaining matching constants and seed settings
+so other settings can be tested without rebuilding. The defaults are the
+tuned values; see the constants at the top of `src/ont/compare.rs` and
+`src/ont/seeds.rs`.
+
+| Argument | Default | Description |
+|---|---|---|
+| `--end-window-len N` | 32 | Bases inward from each read end aligned by the endpoint check. At least 1. |
+| `--max-end-errors N` | 3 | Edits allowed within each endpoint window. |
+| `--max-error-frac FRAC` | 0.12 | Cap on whole-read edit distance, as a fraction of the longer read. 0 to 1. |
+| `--quality-calibration X` | 1.2 | Multiplier on quality-predicted expected errors. At least 0. |
+| `--quality-error-floor FRAC` | 0.002 | Additive errors per base for reads with usable qualities. 0 to 1. |
+| `--pair-distance-cv X` | 0.25 | Relative uncertainty in predicted pair noise (pair budget dispersion). At least 0. |
+| `--pair-tail-probability FRAC` | 0.05 | Lower-tail probability that defines the pair budget. Between 0 and 1, exclusive. |
+| `--seed-drift-frac FRAC` | 0.04 | Seed offset drift allowed per base of distance from the read end. At least 0, less than 1. |
+| `--kmer-len N` | 15 | Seed k-mer length, 2 to 32, at most `--window-len`. |
+| `--window-len N` | 32 | Length of each seed window. |
+| `--num-windows N` | 8 | Seed windows at each read end. At least 1; `--num-windows` × `--window-len` at most 65535. |
+
+**Debug builds only**
+
+| Argument | Default | Description |
+|---|---|---|
+| `--debug-log PATH` | none | Write a TSV line for every comparison and for every read that starts a cluster (see [Debug build](#debug-build-why-comparisons-were-rejected)). |
+
+### Input and output details
+
+- **INPUT** streams directly into clustering. OUTPUT and `--stats` reread it,
+  so INPUT must then be a regular file. Streams (including `-` for stdin and
+  named pipes) require `--assignments` alone; invalid combinations are
+  rejected before input is read.
+- **OUTPUT** for FASTQ input preserves record text except for normalizing
+  line endings to `\n`. Plain output can go to `/dev/stdout` for a parallel
+  compressor.
+
+#### TSV input
+
+`--tsv` reads a tab-separated table with a header row, as produced by the
+viral identification workflow. Reads come from the `seq_id`, `query_seq` and
+`query_qual` columns (rename with `--id-column`, `--seq-column` and
+`--qual-column`); other columns are carried through. An empty quality uses
+`--assumed-error-rate`. OUTPUT then contains every input row, with two
+columns appended as in the short-read `mark_duplicates_similarity` tool:
+`sim_dup_exemplar` (the exemplar's ID) and `sim_dup_group_size` (the group's
+read count on the exemplar's row, `NA` on other rows).
+
+#### Stats output
+
+`--stats PATH` writes one TSV row per read describing its cluster and how
+similar it is to the cluster's leader (the read it was compared with) and
+exemplar (the read kept): `read_idx`, `read_id`, `read_len`, `mean_quality`,
+`cluster_size`, `leader_idx`, `exemplar_idx`, then for the leader
+`strand_to_leader`, `distance_to_leader` (edit distance), `budget_to_leader`
+(the pair budget it fit, `NA` for leaders) and `identity_to_leader`, and for
+the exemplar `strand_to_exemplar`, `distance_to_exemplar` and
+`identity_to_exemplar`. Identity is `1 - distance / longer length`. A summary
+of identities is printed to stderr. Without `--stats`, none of this work is
+done.
 
 #### Debug build: why comparisons were rejected
 

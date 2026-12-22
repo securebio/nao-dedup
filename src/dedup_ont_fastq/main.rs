@@ -22,13 +22,13 @@ use std::path::{Path, PathBuf};
 #[command(about = "Deduplicate single-end ONT reads (FASTQ or TSV)", long_about = None)]
 struct Cli {
     /// Input FASTQ, or TSV with --tsv (plain or gzip), or - for stdin. OUTPUT
-    /// requires a regular file; streams require --assignments without OUTPUT
+    /// and --stats require a regular file; streams require --assignments alone
     #[arg(value_name = "INPUT")]
     input: PathBuf,
 
     /// Output file; gzip-compressed if it ends in .gz. FASTQ input writes
     /// exemplars only; TSV input writes every row plus sim_dup_exemplar and
-    /// sim_dup_group_size columns. Omit for assignments only
+    /// sim_dup_group_size columns. Optional with --assignments or --stats
     #[arg(value_name = "OUTPUT")]
     output: Option<PathBuf>,
 
@@ -42,15 +42,25 @@ struct Cli {
     tsv: bool,
 
     /// TSV column holding the read ID
-    #[arg(long, default_value = "seq_id", requires = "tsv")]
+    #[arg(long, value_name = "NAME", default_value = "seq_id", requires = "tsv")]
     id_column: String,
 
     /// TSV column holding the read sequence
-    #[arg(long, default_value = "query_seq", requires = "tsv")]
+    #[arg(
+        long,
+        value_name = "NAME",
+        default_value = "query_seq",
+        requires = "tsv"
+    )]
     seq_column: String,
 
     /// TSV column holding the Phred+33 quality string (may be empty)
-    #[arg(long, default_value = "query_qual", requires = "tsv")]
+    #[arg(
+        long,
+        value_name = "NAME",
+        default_value = "query_qual",
+        requires = "tsv"
+    )]
     qual_column: String,
 
     /// Write per-read statistics as TSV (gzip if it ends in .gz): each read's
@@ -60,14 +70,14 @@ struct Cli {
     stats: Option<PathBuf>,
 
     /// Endpoint displacement (bases) allowed at each end (at most --end-window-len)
-    #[arg(long, default_value_t = OntDedupParams::default().max_end_offset)]
+    #[arg(long, value_name = "N", default_value_t = OntDedupParams::default().max_end_offset)]
     max_end_offset: usize,
 
     /// Strain divergence against which to protect
-    #[arg(long, default_value_t = OntDedupParams::default().protect_divergence)]
+    #[arg(long, value_name = "FRAC", default_value_t = OntDedupParams::default().protect_divergence)]
     protect_divergence: f64,
     /// Expected error rate for empty or exactly constant qualities
-    #[arg(long, default_value_t = OntDedupParams::default().assumed_error_rate)]
+    #[arg(long, value_name = "FRAC", default_value_t = OntDedupParams::default().assumed_error_rate)]
     assumed_error_rate: f64,
 
     /// Only match reads in the same orientation (for directional libraries)
@@ -75,47 +85,47 @@ struct Cli {
     no_rc: bool,
 
     /// Bases inward from each read end aligned by the endpoint check
-    #[arg(long, help_heading = "Tuning", default_value_t = OntDedupParams::default().end_window_len)]
+    #[arg(long, help_heading = "Tuning", value_name = "N", default_value_t = OntDedupParams::default().end_window_len)]
     end_window_len: usize,
 
     /// Edits allowed within each endpoint window
-    #[arg(long, help_heading = "Tuning", default_value_t = OntDedupParams::default().max_end_errors)]
+    #[arg(long, help_heading = "Tuning", value_name = "N", default_value_t = OntDedupParams::default().max_end_errors)]
     max_end_errors: usize,
 
     /// Cap on whole-read edit distance, as a fraction of the longer read
-    #[arg(long, help_heading = "Tuning", default_value_t = OntDedupParams::default().max_error_frac)]
+    #[arg(long, help_heading = "Tuning", value_name = "FRAC", default_value_t = OntDedupParams::default().max_error_frac)]
     max_error_frac: f64,
 
     /// Multiplier on quality-predicted expected errors
-    #[arg(long, help_heading = "Tuning", default_value_t = OntDedupParams::default().quality_calibration)]
+    #[arg(long, help_heading = "Tuning", value_name = "X", default_value_t = OntDedupParams::default().quality_calibration)]
     quality_calibration: f64,
 
     /// Additive errors per base for reads with usable qualities
-    #[arg(long, help_heading = "Tuning", default_value_t = OntDedupParams::default().quality_error_floor)]
+    #[arg(long, help_heading = "Tuning", value_name = "FRAC", default_value_t = OntDedupParams::default().quality_error_floor)]
     quality_error_floor: f64,
 
     /// Relative uncertainty in predicted pair noise (pair budget dispersion)
-    #[arg(long, help_heading = "Tuning", default_value_t = OntDedupParams::default().pair_distance_cv)]
+    #[arg(long, help_heading = "Tuning", value_name = "X", default_value_t = OntDedupParams::default().pair_distance_cv)]
     pair_distance_cv: f64,
 
     /// Lower-tail probability that defines the pair budget
-    #[arg(long, help_heading = "Tuning", default_value_t = OntDedupParams::default().pair_tail_probability)]
+    #[arg(long, help_heading = "Tuning", value_name = "FRAC", default_value_t = OntDedupParams::default().pair_tail_probability)]
     pair_tail_probability: f64,
 
     /// Seed offset drift allowed per base of distance from the read end
-    #[arg(long, help_heading = "Tuning", default_value_t = OntDedupParams::default().seed_drift_frac)]
+    #[arg(long, help_heading = "Tuning", value_name = "FRAC", default_value_t = OntDedupParams::default().seed_drift_frac)]
     seed_drift_frac: f64,
 
     /// Seed k-mer length
-    #[arg(long, help_heading = "Tuning", default_value_t = OntMinimizerParams::default().kmer_len)]
+    #[arg(long, help_heading = "Tuning", value_name = "N", default_value_t = OntMinimizerParams::default().kmer_len)]
     kmer_len: usize,
 
     /// Length of each seed window
-    #[arg(long, help_heading = "Tuning", default_value_t = OntMinimizerParams::default().window_len)]
+    #[arg(long, help_heading = "Tuning", value_name = "N", default_value_t = OntMinimizerParams::default().window_len)]
     window_len: usize,
 
     /// Seed windows at each read end
-    #[arg(long, help_heading = "Tuning", default_value_t = OntMinimizerParams::default().num_windows)]
+    #[arg(long, help_heading = "Tuning", value_name = "N", default_value_t = OntMinimizerParams::default().num_windows)]
     num_windows: usize,
 
     /// Write a TSV line for every comparison, with the stage that rejected

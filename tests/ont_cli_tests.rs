@@ -730,3 +730,28 @@ fn tuning_flags_change_decisions() {
         "read_idx\texemplar_idx\n0\t0\n1\t1\n"
     );
 }
+
+#[test]
+fn readme_documents_every_cli_argument() {
+    let readme = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md")).unwrap();
+    let help = Command::cargo_bin("dedup_ont_fastq")
+        .unwrap()
+        .arg("--help")
+        .assert()
+        .success();
+    let text = String::from_utf8_lossy(&help.get_output().stdout).into_owned();
+    let flags: Vec<&str> = text
+        .split_whitespace()
+        .filter(|w| w.starts_with("--") && w.len() > 2)
+        .map(|w| w.trim_end_matches(|c: char| !c.is_ascii_alphanumeric()))
+        .filter(|w| *w != "--help")
+        .collect();
+    assert!(flags.len() > 20, "{flags:?}");
+    // The feature-gated flag is documented too.
+    for flag in flags.iter().copied().chain(["--debug-log"]) {
+        assert!(
+            readme.contains(&format!("| `{flag}")),
+            "{flag} is missing from the README argument tables"
+        );
+    }
+}
