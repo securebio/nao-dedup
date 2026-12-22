@@ -39,6 +39,10 @@ struct TsvRow {
 /// Column positions found in a TSV header.
 struct TsvLayout {
     header: Vec<u8>,
+    /// Number of header fields. Every row must have exactly this many, so
+    /// the annotation columns appended to the output line up with the
+    /// header's.
+    fields: usize,
     id: usize,
     seq: usize,
     qual: usize,
@@ -180,28 +184,26 @@ fn read_tsv_row(
     if !read_line(reader, &mut row.line)? {
         return Ok(false);
     }
-    let mut found = 0;
+    let mut fields = 0;
     let mut start = 0;
     for (i, field) in row.line.split(|&b| b == b'\t').enumerate() {
+        fields += 1;
         let range = start..start + field.len();
         start = range.end + 1;
         if i == layout.id {
             row.id = range.clone();
-            found += 1;
         }
         if i == layout.seq {
             row.seq = range.clone();
-            found += 1;
         }
         if i == layout.qual {
             row.qual = range;
-            found += 1;
         }
     }
-    if found != 3 {
-        let needed = layout.id.max(layout.seq).max(layout.qual) + 1;
+    if fields != layout.fields {
         return Err(invalid(&format!(
-            "expected at least {needed} tab-separated fields"
+            "expected {} tab-separated fields as in the header, got {fields}",
+            layout.fields
         )));
     }
     // An empty quality uses the assumed error rate; otherwise lengths must agree.
@@ -282,6 +284,7 @@ fn read_tsv_header(reader: &mut impl BufRead, columns: &TsvColumns) -> io::Resul
         find(&columns.qual)?,
     );
     Ok(TsvLayout {
+        fields: names.len(),
         header,
         id,
         seq,
@@ -380,7 +383,13 @@ mod tests {
         let header = b"seq_id\tquery_seq\tquery_qual\n";
         assert!(
             message(&[&header[..], b"r0\tACG\n"].concat())
-                .starts_with("TSV line 2: expected at least 3")
+                .starts_with("TSV line 2: expected 3 tab-separated fields as in the header, got 2")
+        );
+        // Extra fields would misalign the appended annotation columns too,
+        // even after the selected columns.
+        assert!(
+            message(&[&header[..], b"r0\tA\tI\nr1\tA\tI\textra\n"].concat())
+                .starts_with("TSV line 3: expected 3 tab-separated fields as in the header, got 4")
         );
         assert!(
             message(&[&header[..], b"r0\tA\tI\nr1\tACG\tII\n"].concat())

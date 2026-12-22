@@ -187,7 +187,9 @@ tuned values; see the constants at the top of `src/ont/compare.rs` and
 By default, input is a tab-separated table with a header row, as produced by
 the viral identification workflow. Reads come from the `seq_id`, `query_seq` and
 `query_qual` columns (rename with `--id-column`, `--seq-column` and
-`--qual-column`); other columns are carried through. An empty quality uses
+`--qual-column`); other columns are carried through. Every row must have as
+many tab-separated fields as the header, so the appended columns line up;
+other rows are an error naming the line. An empty quality uses
 `--assumed-error-rate`. `--output` then contains every input row, with two
 columns appended as in the short-read `mark_duplicates_similarity` tool:
 `sim_dup_exemplar` (the exemplar's ID) and `sim_dup_group_size` (the group's
