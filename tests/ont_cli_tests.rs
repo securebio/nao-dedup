@@ -45,6 +45,21 @@ fn fastq_cli() -> Command {
     cmd
 }
 
+/// Decode a file that must be gzip-compressed (for outputs named `.gz`).
+fn read_gz(path: &Path) -> String {
+    let bytes = fs::read(path).unwrap();
+    assert!(
+        bytes.starts_with(&[0x1f, 0x8b]),
+        "{} is not gzip",
+        path.display()
+    );
+    let mut text = String::new();
+    MultiGzDecoder::new(&bytes[..])
+        .read_to_string(&mut text)
+        .unwrap();
+    text
+}
+
 fn read_maybe_gz(path: &Path) -> String {
     let bytes = fs::read(path).unwrap();
     if bytes.starts_with(&[0x1f, 0x8b]) {
@@ -87,7 +102,7 @@ fn deduplicates_gzipped_fastq_and_writes_assignments() {
         .assert()
         .success();
 
-    let output = read_maybe_gz(&out_path);
+    let output = read_gz(&out_path);
     let names: Vec<_> = output.lines().step_by(4).collect();
     assert_eq!(names, ["@r1", "@r2"]);
     assert_eq!(
@@ -178,8 +193,7 @@ fn gz_output_is_compressed() {
         .arg(&out_path)
         .assert()
         .success();
-    assert!(fs::read(&out_path).unwrap().starts_with(&[0x1f, 0x8b]));
-    assert!(read_maybe_gz(&out_path).starts_with("@r0\n"));
+    assert!(read_gz(&out_path).starts_with("@r0\n"));
 }
 
 #[test]
@@ -581,7 +595,7 @@ fn tsv_input_annotates_every_row_with_its_exemplar() {
         .assert()
         .success();
 
-    let output = read_maybe_gz(&out_path);
+    let output = read_gz(&out_path);
     let lines: Vec<_> = output.lines().collect();
     let input_lines: Vec<_> = input.lines().collect();
     assert_eq!(
@@ -839,7 +853,7 @@ fn stats_report_similarity_to_leader_and_exemplar() {
         ),
         "{stderr}"
     );
-    let stats = read_maybe_gz(&dir.path().join("stats.tsv.gz"));
+    let stats = read_gz(&dir.path().join("stats.tsv.gz"));
     let rows: Vec<Vec<&str>> = stats.lines().map(|l| l.split('\t').collect()).collect();
     assert_eq!(
         rows[0],
