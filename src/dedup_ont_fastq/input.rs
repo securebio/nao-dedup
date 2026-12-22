@@ -272,11 +272,34 @@ fn read_tsv_header(reader: &mut impl BufRead, columns: &TsvColumns) -> io::Resul
         return Err(invalid("TSV input is empty (expected a header line)"));
     }
     let names: Vec<&[u8]> = header.split(|&b| b == b'\t').collect();
+    // One column must not serve two roles (say, qualities read from the
+    // sequence column, whose letters are valid Phred+33).
+    let roles = [
+        ("--id-column", &columns.id),
+        ("--seq-column", &columns.seq),
+        ("--qual-column", &columns.qual),
+    ];
+    for (i, (flag, name)) in roles.iter().enumerate() {
+        if let Some((other, _)) = roles[..i].iter().find(|(_, n)| n == name) {
+            return Err(invalid(&format!(
+                "{other} and {flag} both name column '{name}'"
+            )));
+        }
+    }
     let find = |name: &str| {
-        names
+        let mut matches = names
             .iter()
-            .position(|&n| n == name.as_bytes())
-            .ok_or_else(|| invalid(&format!("TSV header is missing column '{name}'")))
+            .enumerate()
+            .filter(|&(_, &n)| n == name.as_bytes());
+        let (position, _) = matches
+            .next()
+            .ok_or_else(|| invalid(&format!("TSV header is missing column '{name}'")))?;
+        if matches.next().is_some() {
+            return Err(invalid(&format!(
+                "TSV header has more than one column named '{name}'"
+            )));
+        }
+        Ok(position)
     };
     let (id, seq, qual) = (
         find(&columns.id)?,
@@ -380,6 +403,13 @@ mod tests {
         let message = |input: &[u8]| read(input).unwrap_err().to_string();
         assert!(message(b"").contains("expected a header"));
         assert!(message(b"seq_id\tquery_seq\n").contains("missing column 'query_qual'"));
+        // A repeated name is ambiguous, whichever copy holds the reads.
+        assert_eq!(
+            message(b"seq_id\tquery_seq\tquery_qual\tquery_seq\n"),
+            "TSV header has more than one column named 'query_seq'"
+        );
+        // Columns not read may repeat.
+        assert!(read(b"seq_id\tquery_seq\tquery_qual\tx\tx\n").is_ok());
         let header = b"seq_id\tquery_seq\tquery_qual\n";
         assert!(
             message(&[&header[..], b"r0\tACG\n"].concat())
@@ -396,5 +426,30 @@ mod tests {
                 .starts_with("TSV line 3: sequence and quality")
         );
         assert!(message(&[&header[..], b"r0\tA\t\x1f\n"].concat()).contains("Phred+33"));
+    }
+
+    #[test]
+    fn tsv_roles_need_distinct_columns() {
+        let input = b"seq_id\tquery_seq\tquery_qual\n";
+        let error = |columns: TsvColumns| {
+            record_reader(io::Cursor::new(input.to_vec()), Some(&columns))
+                .err()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(
+            error(TsvColumns {
+                qual: "query_seq".into(),
+                ..columns()
+            }),
+            "--seq-column and --qual-column both name column 'query_seq'"
+        );
+        assert_eq!(
+            error(TsvColumns {
+                seq: "seq_id".into(),
+                ..columns()
+            }),
+            "--id-column and --seq-column both name column 'seq_id'"
+        );
     }
 }
