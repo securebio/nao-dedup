@@ -184,19 +184,21 @@ tuned values; see the constants at the top of `src/ont/compare.rs` and
 
 #### TSV input
 
-By default, input is a tab-separated table with a header row, as produced by
-the viral identification workflow. Reads come from the `seq_id`, `query_seq` and
+By default, input is a tab-separated table with a header row, as produced by the
+viral identification workflow. Reads come from the `seq_id`, `query_seq` and
 `query_qual` columns (rename with `--id-column`, `--seq-column` and
-`--qual-column`), which must be three different columns, each named once in
-the header; other columns are carried through. Every row must have as
-many tab-separated fields as the header, so the appended columns line up;
-other rows are an error naming the line. An empty quality uses
-`--assumed-error-rate`. `--output` then contains every input row, with two
-columns appended as in the short-read `mark_duplicates_similarity` tool:
-`sim_dup_exemplar` (the exemplar's ID) and `sim_dup_group_size` (the group's
-read count on the exemplar's row, `NA` on other rows). Input that already has
-either column is refused when writing `--output`, rather than gaining a
-second copy, so run the tool before any step that pads those columns.
+`--qual-column`), which must be three different columns, each named once in the
+header; other columns are carried through. Every row must have as many
+tab-separated fields as the header, so the appended columns line up; other rows
+are an error naming the line. An empty quality uses `--assumed-error-rate`.
+`--output` then contains every input row, with two columns appended as in the
+short-read `mark_duplicates_similarity` tool: `sim_dup_exemplar` (the exemplar's
+ID) and `sim_dup_group_size` (the group's read count on the exemplar's row, `NA`
+on other rows). Exemplar IDs must be non-empty and differ between groups, or
+`--output` is refused, since `sim_dup_exemplar` would not identify the group.
+Input that already has either column is refused when writing `--output`, rather
+than gaining a second copy, so run the tool before any step that pads those
+columns.
 
 Each invocation is one deduplication group: every row is clustered with every
 other, and columns such as sample or library are carried through but not used

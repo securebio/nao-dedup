@@ -480,6 +480,26 @@ struct Exemplar {
     seq: Option<Vec<u8>>,
 }
 
+/// Refuse exemplars that share an ID, since `sim_dup_exemplar` would then
+/// merge their groups for anything grouping rows by it.
+fn check_unique_ids(exemplars: &HashMap<usize, Exemplar>) -> io::Result<()> {
+    let mut by_id: Vec<(&[u8], usize)> = exemplars
+        .iter()
+        .map(|(&idx, exemplar)| (exemplar.id.as_slice(), idx))
+        .collect();
+    by_id.sort_unstable();
+    match by_id.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+        Some(pair) => Err(invalid(&format!(
+            "TSV lines {} and {}: exemplars of different groups share the ID '{}', \
+             so sim_dup_exemplar could not tell the groups apart",
+            pair[0].1 + 2,
+            pair[1].1 + 2,
+            String::from_utf8_lossy(pair[0].0)
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Reread the input to collect exemplar IDs (if `ids`) and, for stats, the
 /// sequences of exemplars of clusters with more than one read.
 fn collect_exemplars(
@@ -499,6 +519,13 @@ fn collect_exemplars(
                 .then(|| stats::normalize(reader.seq()));
             if ids || seq.is_some() {
                 let id = if ids {
+                    if reader.id().is_empty() {
+                        return Err(invalid(&format!(
+                            "TSV line {}: exemplar has an empty ID, so \
+                             sim_dup_exemplar could not name its group",
+                            idx + 2
+                        )));
+                    }
                     reader.id().to_vec()
                 } else {
                     Vec::new()
@@ -512,6 +539,9 @@ fn collect_exemplars(
         return Err(invalid(&format!(
             "input changed between passes ({total} then {idx} reads)"
         )));
+    }
+    if ids {
+        check_unique_ids(&exemplars)?;
     }
     Ok(exemplars)
 }

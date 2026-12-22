@@ -635,6 +635,52 @@ fn tsv_output_refuses_already_annotated_input() {
 }
 
 #[test]
+fn tsv_output_refuses_ambiguous_exemplar_ids() {
+    let mut rng = StdRng::seed_from_u64(33);
+    let (a, b) = (random_seq(1000, &mut rng), random_seq(1000, &mut rng));
+    let dir = TempDir::new().unwrap();
+    let run = |records: &[(&str, &str, char)]| {
+        let in_path = dir.path().join("in.tsv");
+        fs::write(&in_path, tsv(records)).unwrap();
+        let out = dir.path().join("out.tsv");
+        let result = Command::cargo_bin("dedup_ont_fastq")
+            .unwrap()
+            .arg("-i")
+            .arg(&in_path)
+            .arg("-o")
+            .arg(&out)
+            .assert();
+        (result, out)
+    };
+    // Two groups whose exemplars share an ID.
+    let (result, out) = run(&[("r0", &a, '5'), ("dup", &b, '5'), ("dup", &a, '?')]);
+    let result = result.failure();
+    let stderr = stderr_of(&result);
+    assert!(
+        stderr.contains("TSV lines 3 and 4: exemplars of different groups share the ID 'dup'"),
+        "{stderr}"
+    );
+    assert!(!out.exists());
+    // An empty exemplar ID.
+    let (result, out) = run(&[("r0", &a, '5'), ("", &b, '5')]);
+    let result = result.failure();
+    let stderr = stderr_of(&result);
+    assert!(
+        stderr.contains("TSV line 3: exemplar has an empty ID"),
+        "{stderr}"
+    );
+    assert!(!out.exists());
+    // Repeated or empty IDs on rows that are not exemplars are unambiguous.
+    let (result, _) = run(&[
+        ("r0", &a, '?'),
+        ("r0", &a, '5'),
+        ("", &a, '5'),
+        ("r1", &b, '5'),
+    ]);
+    result.success();
+}
+
+#[test]
 fn tsv_columns_are_configurable_and_qualities_may_be_empty() {
     let mut rng = StdRng::seed_from_u64(31);
     let a = random_seq(1000, &mut rng);
