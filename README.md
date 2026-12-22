@@ -197,6 +197,11 @@ read count on the exemplar's row, `NA` on other rows). Input that already has
 either column is refused when writing `--output`, rather than gaining a
 second copy, so run the tool before any step that pads those columns.
 
+Each invocation is one deduplication group: every row is clustered with every
+other, and columns such as sample or library are carried through but not used
+to partition. Run the tool once per sample (or library) so a read is never
+assigned to an exemplar from another one.
+
 #### Stats output
 
 `--stats PATH` writes one TSV row per read describing its cluster and how
