@@ -333,7 +333,8 @@ tail probability and seed drift), defaulting to the tuned values, and
 The library panics on invalid parameters, malformed nonempty Phred+33
 qualities, or nonempty quality/sequence length mismatches. The CLI reports
 these as errors.
-`ont::validate_quality` checks the byte range without panicking.
+`ont::validate_quality` checks the byte range without panicking, and
+`ont::reverse_complement` applies the orientation rule used in matching.
 
 See `src/dedup_ont_fastq/main.rs` for an example with file I/O.
 

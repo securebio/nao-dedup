@@ -2,7 +2,7 @@
 //! cluster's leader (the read it was compared with) and exemplar (the read
 //! kept).
 
-use nao_dedup::ont::OntDedupContext;
+use nao_dedup::ont::{OntDedupContext, reverse_complement};
 use std::io::{self, Write};
 
 pub const HEADER: &str = "read_idx\tread_id\tread_len\tmean_quality\tcluster_size\t\
@@ -12,19 +12,6 @@ identity_to_leader\tstrand_to_exemplar\tdistance_to_exemplar\tidentity_to_exempl
 /// Uppercase, as the library compares reads.
 pub fn normalize(seq: &[u8]) -> Vec<u8> {
     seq.to_ascii_uppercase()
-}
-
-fn reverse_complement(seq: &[u8]) -> Vec<u8> {
-    seq.iter()
-        .rev()
-        .map(|&b| match b {
-            b'A' => b'T',
-            b'T' => b'A',
-            b'C' => b'G',
-            b'G' => b'C',
-            other => other,
-        })
-        .collect()
 }
 
 /// 1 - distance / longer length: the fraction of the longer read's length not
@@ -180,10 +167,5 @@ mod tests {
         assert_eq!(identity(0, 0, 0), 1.0);
         assert_eq!(identity(10, 100, 90), 0.9);
         assert_eq!(identity(10, 90, 100), 0.9);
-    }
-
-    #[test]
-    fn reverse_complement_keeps_other_bytes() {
-        assert_eq!(reverse_complement(b"AACGTN"), b"NACGTT");
     }
 }

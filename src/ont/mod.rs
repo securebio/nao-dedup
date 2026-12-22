@@ -17,9 +17,10 @@ pub use compare::{OntDedupParams, validate_quality};
 pub use context::{OntDedupContext, OntDedupStats, OntReadMatch};
 pub use seeds::OntMinimizerParams;
 
-/// Reverse complement of an ACGT sequence; other bytes (e.g. N) are kept.
-#[cfg(test)]
-pub(crate) fn reverse_complement(seq: &[u8]) -> Vec<u8> {
+/// Reverse complement of an ACGT sequence (either case); other bytes (e.g.
+/// N) are kept. This is the orientation rule clustering uses, so callers
+/// comparing reads in their matched orientation should use it too.
+pub fn reverse_complement(seq: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     reverse_complement_into(seq, &mut out);
     out
@@ -51,5 +52,13 @@ pub(crate) mod test_util {
 
     pub fn substitute(seq: &mut [u8], pos: usize) {
         seq[pos] = if seq[pos] == b'A' { b'C' } else { b'A' };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reverse_complement_keeps_case_and_other_bytes() {
+        assert_eq!(super::reverse_complement(b"AaCGTN"), b"NACGtT");
     }
 }
