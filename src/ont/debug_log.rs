@@ -101,3 +101,98 @@ impl DebugLog {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    type Shared<T> = Rc<RefCell<T>>;
+
+    /// Fails every write after the first `ok_writes`, numbering its errors,
+    /// and optionally fails flushes. Shares the bytes and calls it saw.
+    struct Faulty {
+        ok_writes: usize,
+        fail_flush: bool,
+        writes: Shared<usize>,
+        bytes: Shared<Vec<u8>>,
+    }
+
+    impl Write for Faulty {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut writes = self.writes.borrow_mut();
+            *writes += 1;
+            if *writes > self.ok_writes {
+                return Err(io::Error::other(format!("write {writes} failed")));
+            }
+            self.bytes.borrow_mut().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.fail_flush {
+                Err(io::Error::other("flush failed"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn log(ok_writes: usize, fail_flush: bool) -> (DebugLog, Shared<usize>, Shared<Vec<u8>>) {
+        let (writes, bytes) = (Rc::default(), Rc::default());
+        let out = Faulty {
+            ok_writes,
+            fail_flush,
+            writes: Rc::clone(&writes),
+            bytes: Rc::clone(&bytes),
+        };
+        (DebugLog::new(Box::new(out)), writes, bytes)
+    }
+
+    fn events(log: &mut DebugLog) {
+        log.comparison(1, 0, false, (100, 100), &Ok((2, 5)));
+        log.comparison(2, 0, true, (100, 90), &Err(Rejection::LengthCap { cap: 4 }));
+        log.new_cluster(2, 90, 1, (8, 8));
+    }
+
+    #[test]
+    fn first_write_error_is_reported_and_later_events_dropped() {
+        // The header succeeds and the first event fails.
+        let (mut log, writes, bytes) = log(1, false);
+        events(&mut log);
+        let failed_at = *writes.borrow();
+        events(&mut log);
+        // No write is attempted after the first error.
+        assert_eq!(*writes.borrow(), failed_at);
+        assert_eq!(
+            log.finish().unwrap_err().to_string(),
+            format!("write {failed_at} failed")
+        );
+        assert!(
+            String::from_utf8(bytes.take())
+                .unwrap()
+                .starts_with("read_idx\t")
+        );
+    }
+
+    #[test]
+    fn flush_error_is_reported() {
+        let (mut log, _, bytes) = log(usize::MAX, true);
+        events(&mut log);
+        assert_eq!(log.finish().unwrap_err().to_string(), "flush failed");
+        let text = String::from_utf8(bytes.take()).unwrap();
+        assert_eq!(text.lines().count(), 4);
+        assert!(
+            text.contains("\tlength_cap\tlength_diff=10;cap=4\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn successful_log_finishes_cleanly() {
+        let (mut log, _, _) = log(usize::MAX, false);
+        events(&mut log);
+        assert!(log.finish().is_ok());
+    }
+}
