@@ -161,20 +161,14 @@ sweeps (`examples/ont_eval.rs`) and near-miss merge-probability grid
 
 ## CLI and storage
 
-The CLI takes `-i/--input`, optional `-o/--output`, `--assignments`,
-`--protect-divergence` and `--no-rc`, plus expert `--max-end-offset` and
+The CLI takes positional `INPUT` and `OUTPUT` FASTQ files, as
+`dedup_interleaved_fastq` does, plus optional `--assignments`, `--stats`,
+`--protect-divergence` and `--no-rc`, expert `--max-end-offset` and
 `--assumed-error-rate`, and tuning flags for the remaining constants and seed
-settings (see the README). Input is a TSV with ID, sequence and quality columns
-by default, or plain or gzip FASTQ with `--fastq`; gzip is detected from
-content. Named paths and TSV-by-default keep the interface in line with the
-Illumina similarity tool, `mark_duplicates_similarity`, which reads only TSV,
-so the ONT and short-read pipeline steps call their tools the same way.
-Assignments are written after finalization in input order. Writing `--output`
-rereads the input (twice for TSV, which first collects exemplar IDs), so it
-must be a regular file, as it must for `--stats`; streams such as stdin require
-`--assignments` alone. TSV output keeps every row and appends
-`sim_dup_exemplar` and `sim_dup_group_size`, matching the short-read similarity
-tool. `--stats` writes each read's edit distance and identity to its leader
+settings (see the README). Input may be plain or gzip, detected from content.
+Writing exemplars rereads the input, so it must be a regular file rather than a
+stream. Assignments are written after finalization in input order.
+`--stats` writes each read's edit distance and identity to its leader
 (recorded during clustering) and to its exemplar (computed in a later pass,
 bounded by the sum of both reads' distances to the leader). Builds with the
 `debug-log` Cargo feature add `--debug-log`, which records the stage that
@@ -199,7 +193,7 @@ reads cost proportionally more.
   duplicate recall at defaults, related-strain protection at defaults, and rare
   strains in dense mixed clusters. The shared generator is in
   `tests/common/sim.rs`.
-- CLI tests cover FASTQ, gzip, streams, assignments, and input validation.
+- CLI tests cover FASTQ, gzip, assignments, stats, and input validation.
 
 The simulator, parameter sweeps and near-miss experiments used to tune the
 defaults live on the separate `coding-agent/ont-tuning-toolkit` branch, along
