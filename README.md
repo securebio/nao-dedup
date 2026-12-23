@@ -132,7 +132,7 @@ Run `dedup_ont_fastq --help` for the same list.
 | `--protect-divergence FRAC` | 0.015 | Strain divergence against which to protect. Each pair gets a cutoff based on expected sequencing noise and this divergence; short or noisy reads can remain unmerged when the evidence is insufficient. Lower values protect closer strains and merge less; higher values merge more. Greater than 0, at most 1. |
 | `--no-rc` | off | Only match reads in the same orientation (for directional libraries). |
 | `--max-end-offset N` | 2 | Endpoint displacement (bases) allowed at each end at no cost. `--max-end-offset` + `--max-end-errors` must be less than `--end-window-len`, so the displacement check can't skip the whole window. |
-| `--assumed-error-rate FRAC` | 0.01 | 0 to 1. Per-base noise for reads with empty or exactly constant qualities; the quality calibration and floor do not apply to these reads. The CLI reports how many reads and comparisons used it. |
+| `--assumed-error-rate FRAC` | 0.01 | 0 to 1. Per-base noise for reads whose qualities are all the same value; the quality calibration and floor do not apply to these reads. The CLI reports how many reads and comparisons used it. |
 
 **Tuning.** These expose the remaining matching constants and seed settings
 so other settings can be tested without rebuilding. The defaults are the

@@ -454,6 +454,19 @@ fn takes_positional_input_and_output_like_the_interleaved_tool() {
 }
 
 #[test]
+fn rejects_tsv_input() {
+    // A table earlier versions read by default is not detected as TSV.
+    let (result, dir) = run_on("seq_id\tquery_seq\tquery_qual\nr0\tACGT\tIIII\n", &[]);
+    let result = result.failure();
+    assert!(
+        stderr_of(&result).contains("FASTQ record 1: FASTQ header must start with '@'"),
+        "{}",
+        stderr_of(&result)
+    );
+    assert!(!dir.path().join("out.fastq").exists());
+}
+
+#[test]
 fn rejects_streams_before_writing() {
     let dir = TempDir::new().unwrap();
     let output = dir.path().join("out.fastq");

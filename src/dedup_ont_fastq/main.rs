@@ -49,7 +49,7 @@ struct Cli {
     /// Strain divergence against which to protect
     #[arg(long, value_name = "FRAC", default_value_t = OntDedupParams::default().protect_divergence)]
     protect_divergence: f64,
-    /// Expected error rate for empty or exactly constant qualities
+    /// Expected error rate for reads whose qualities are all the same value
     #[arg(long, value_name = "FRAC", default_value_t = OntDedupParams::default().assumed_error_rate)]
     assumed_error_rate: f64,
 
