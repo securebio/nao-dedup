@@ -104,39 +104,26 @@ share both endpoints and match within an indel-aware edit budget. Opposite
 strands match by default. Read ends should be fragment ends, so trim adapters,
 barcodes and primers first. See [docs/ont-design.md](docs/ont-design.md).
 
-The interface follows the Illumina similarity tool used by the pipeline,
-`mark_duplicates_similarity`: input and output are named (`-i/--input`,
-`-o/--output`), input is a TSV by default, and the output adds the same
-`sim_dup_exemplar` and `sim_dup_group_size` columns. Keeping them in line lets
-the ONT and short-read pipeline steps call their tools the same way. FASTQ
-input is opt-in with `--fastq`.
+Like `dedup_interleaved_fastq`, it takes an input and an output FASTQ file and
+writes one exemplar per duplicate group.
 
 ```bash
 cargo build --release --bin dedup_ont_fastq
-# TSV (default): every row, annotated with its exemplar
-./target/release/dedup_ont_fastq -i hits.tsv.gz -o hits_dedup.tsv.gz
-# FASTQ: exemplar reads only
-./target/release/dedup_ont_fastq --fastq -i input.fastq.gz -o output.fastq.gz \
-  --assignments assignments.tsv
+./target/release/dedup_ont_fastq input.fastq.gz output.fastq.gz
 ```
 
 ### Command-line reference
 
-Run `dedup_ont_fastq --help` for the same list. At least one of `--output`,
-`--assignments` or `--stats` is required.
+Run `dedup_ont_fastq --help` for the same list.
 
 **Input and output**
 
 | Argument | Default | Description |
 |---|---|---|
-| `--input PATH` (`-i`) | required | Input reads: a TSV, or FASTQ with `--fastq`. Plain or gzip, detected by content. `-` reads stdin. |
-| `--output PATH` (`-o`) | none | Output file, gzip-compressed if it ends in `.gz`. TSV input writes every row with `sim_dup_exemplar` and `sim_dup_group_size` appended; FASTQ input writes one exemplar per group. |
+| `INPUT` | required | Input FASTQ file. Plain or gzip, detected by content. Must be a regular file, not a stream, because it is read more than once. |
+| `OUTPUT` | required | Output FASTQ file with one exemplar per group, gzip-compressed if it ends in `.gz`. |
 | `--assignments PATH` | none | Write `read_idx`/`exemplar_idx` for every read, using 0-based input positions. |
 | `--stats PATH` | none | Write per-read similarity to the leader and exemplar (see [Stats output](#stats-output)). Gzip if it ends in `.gz`. |
-| `--fastq` | off | Read FASTQ instead of the default TSV (see [TSV input](#tsv-input)). |
-| `--id-column NAME` | `seq_id` | TSV column holding the read ID. Not with `--fastq`. |
-| `--seq-column NAME` | `query_seq` | TSV column holding the read sequence. Not with `--fastq`. |
-| `--qual-column NAME` | `query_qual` | TSV column holding the Phred+33 quality string, which may be empty. Not with `--fastq`. |
 
 **Matching**
 
@@ -145,7 +132,7 @@ Run `dedup_ont_fastq --help` for the same list. At least one of `--output`,
 | `--protect-divergence FRAC` | 0.015 | Strain divergence against which to protect. Each pair gets a cutoff based on expected sequencing noise and this divergence; short or noisy reads can remain unmerged when the evidence is insufficient. Lower values protect closer strains and merge less; higher values merge more. Greater than 0, at most 1. |
 | `--no-rc` | off | Only match reads in the same orientation (for directional libraries). |
 | `--max-end-offset N` | 2 | Endpoint displacement (bases) allowed at each end at no cost. `--max-end-offset` + `--max-end-errors` must be less than `--end-window-len`, so the displacement check can't skip the whole window. |
-| `--assumed-error-rate FRAC` | 0.01 | 0 to 1. Per-base noise for reads with empty or exactly constant qualities; the quality calibration and floor do not apply to these reads. The CLI reports how many reads and comparisons used it. |
+| `--assumed-error-rate FRAC` | 0.01 | 0 to 1. Per-base noise for reads whose qualities are all the same value; the quality calibration and floor do not apply to these reads. The CLI reports how many reads and comparisons used it. |
 
 **Tuning.** These expose the remaining matching constants and seed settings
 so other settings can be tested without rebuilding. The defaults are the
@@ -174,36 +161,12 @@ tuned values; see the constants at the top of `src/ont/compare.rs` and
 
 ### Input and output details
 
-- **`--input`** streams directly into clustering. `--output` and `--stats`
-  reread it, so it must then be a regular file. Streams (including `-` for
-  stdin and named pipes) require `--assignments` alone; invalid combinations
-  are rejected before input is read.
-- **`--output`** for FASTQ input preserves record text except for normalizing
-  line endings to `\n`. Plain output can go to `/dev/stdout` for a parallel
-  compressor.
+Records are written unchanged except that line endings become `\n`. Plain
+output can go to `/dev/stdout` for a parallel compressor.
 
-#### TSV input
-
-By default, input is a tab-separated table with a header row, as produced by the
-viral identification workflow. Reads come from the `seq_id`, `query_seq` and
-`query_qual` columns (rename with `--id-column`, `--seq-column` and
-`--qual-column`), which must be three different columns, each named once in the
-header; other columns are carried through. Every row must have as many
-tab-separated fields as the header, so the appended columns line up; other rows
-are an error naming the line. An empty quality uses `--assumed-error-rate`.
-`--output` then contains every input row, with two columns appended as in the
-short-read `mark_duplicates_similarity` tool: `sim_dup_exemplar` (the exemplar's
-ID) and `sim_dup_group_size` (the group's read count on the exemplar's row, `NA`
-on other rows). Exemplar IDs must be non-empty and differ between groups, or
-`--output` is refused, since `sim_dup_exemplar` would not identify the group.
-Input that already has either column is refused when writing `--output`, rather
-than gaining a second copy, so run the tool before any step that pads those
-columns.
-
-Each invocation is one deduplication group: every row is clustered with every
-other, and columns such as sample or library are carried through but not used
-to partition. Run the tool once per sample (or library) so a read is never
-assigned to an exemplar from another one.
+Each invocation is one deduplication group: every read is clustered with every
+other. Run the tool once per sample (or library) so a read is never assigned to
+an exemplar from another one.
 
 #### Stats output
 
@@ -230,8 +193,8 @@ this code.
 
 ```bash
 cargo build --release --features debug-log --bin dedup_ont_fastq
-./target/release/dedup_ont_fastq -i hits.tsv.gz --assignments a.tsv \
-  --debug-log debug.tsv
+./target/release/dedup_ont_fastq --debug-log debug.tsv \
+  input.fastq.gz output.fastq.gz
 ```
 
 Columns are `read_idx`, `leader_idx` (0-based input positions), `strand`
@@ -252,12 +215,6 @@ the stages run:
 
 A read is compared only with leaders that share seeds at both ends, so a
 `new_cluster` line with `candidates=0` means no leader got that far.
-
-For a single pass from plain or gzip stdin, write assignments only:
-
-```bash
-cat hits.tsv.gz | ./target/release/dedup_ont_fastq -i - --assignments assignments.tsv
-```
 
 The CLI targets Unix-like systems. For use from Rust, see
 [ONT library](#ont-library).

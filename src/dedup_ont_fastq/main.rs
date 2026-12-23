@@ -1,22 +1,14 @@
-//! Deduplicate single-end ONT reads from TSV or FASTQ.
+//! Deduplicate single-end ONT FASTQ files.
 //!
-//! Stream reads into clusters, then optionally reread to write every row
-//! annotated with its exemplar (TSV) or exemplar records only (FASTQ).
-//!
-//! The interface follows the Illumina similarity tool,
-//! `mark_duplicates_similarity`, which the pipeline runs on the same kind of
-//! table: named `-i/--input` and `-o/--output` instead of positional paths,
-//! TSV input by default, and the same `sim_dup_exemplar` and
-//! `sim_dup_group_size` output columns. Keeping the two in line lets the ONT
-//! and short-read pipeline steps call their tools the same way. FASTQ input,
-//! which the Illumina similarity tool lacks, is opt-in with `--fastq`.
+//! Stream reads into clusters, then reread the input to write the exemplar
+//! records. Input and output are positional, as in `dedup_interleaved_fastq`.
 
 mod input;
 mod output;
 mod stats;
 
 use clap::Parser;
-use input::{TsvColumns, invalid, open_input, with_path};
+use input::{invalid, open_input, with_path};
 use nao_dedup::ont::{OntDedupContext, OntDedupParams, OntMinimizerParams};
 use output::Output;
 use stats::StatsWriter;
@@ -27,63 +19,25 @@ use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(name = "dedup_ont_fastq")]
-#[command(about = "Deduplicate single-end ONT reads (TSV, or FASTQ with --fastq)", long_about = None)]
+#[command(about = "Deduplicate single-end ONT FASTQ files", long_about = None)]
 struct Cli {
-    // -i/--input and -o/--output are named, not positional, to match the
-    // Illumina similarity tool (mark_duplicates_similarity); see the module
-    // docs.
-    /// Input TSV, or FASTQ with --fastq (plain or gzip), or - for stdin.
-    /// --output and --stats require a regular file; streams require
-    /// --assignments alone
-    #[arg(short, long, value_name = "PATH")]
+    /// Input FASTQ file (plain or gzip). Must be a regular file, not a
+    /// stream, because it is read more than once
+    #[arg(value_name = "INPUT")]
     input: PathBuf,
 
-    /// Output file; gzip-compressed if it ends in .gz. TSV input writes every
-    /// row plus sim_dup_exemplar and sim_dup_group_size columns; FASTQ input
-    /// writes exemplars only. Optional with --assignments or --stats
-    #[arg(short, long, value_name = "PATH")]
-    output: Option<PathBuf>,
+    /// Output FASTQ file (exemplars only); gzip-compressed if it ends in .gz
+    #[arg(value_name = "OUTPUT")]
+    output: PathBuf,
 
     /// Write each read's exemplar as TSV (read_idx, exemplar_idx;
     /// 0-based positions in the input)
     #[arg(long, value_name = "PATH")]
     assignments: Option<PathBuf>,
 
-    /// Read FASTQ instead of the default TSV. TSV is the default to match the
-    /// Illumina similarity tool, which reads only TSV
-    #[arg(long)]
-    fastq: bool,
-
-    /// TSV column holding the read ID
-    #[arg(
-        long,
-        value_name = "NAME",
-        default_value = "seq_id",
-        conflicts_with = "fastq"
-    )]
-    id_column: String,
-
-    /// TSV column holding the read sequence
-    #[arg(
-        long,
-        value_name = "NAME",
-        default_value = "query_seq",
-        conflicts_with = "fastq"
-    )]
-    seq_column: String,
-
-    /// TSV column holding the Phred+33 quality string (may be empty)
-    #[arg(
-        long,
-        value_name = "NAME",
-        default_value = "query_qual",
-        conflicts_with = "fastq"
-    )]
-    qual_column: String,
-
     /// Write per-read statistics as TSV (gzip if it ends in .gz): each read's
     /// cluster, leader and exemplar, and its edit distance and identity to
-    /// both. Requires a regular file --input
+    /// both
     #[arg(long, value_name = "PATH")]
     stats: Option<PathBuf>,
 
@@ -95,7 +49,7 @@ struct Cli {
     /// Strain divergence against which to protect
     #[arg(long, value_name = "FRAC", default_value_t = OntDedupParams::default().protect_divergence)]
     protect_divergence: f64,
-    /// Expected error rate for empty or exactly constant qualities
+    /// Expected error rate for reads whose qualities are all the same value
     #[arg(long, value_name = "FRAC", default_value_t = OntDedupParams::default().assumed_error_rate)]
     assumed_error_rate: f64,
 
@@ -154,19 +108,6 @@ struct Cli {
     debug_log: Option<PathBuf>,
 }
 
-/// Columns appended to TSV output, as in the Illumina similarity tool.
-const ANNOTATION_COLUMNS: [&str; 2] = ["sim_dup_exemplar", "sim_dup_group_size"];
-
-impl Cli {
-    fn tsv_columns(&self) -> Option<TsvColumns> {
-        (!self.fastq).then(|| TsvColumns {
-            id: self.id_column.clone(),
-            seq: self.seq_column.clone(),
-            qual: self.qual_column.clone(),
-        })
-    }
-}
-
 /// Refuse to run if an output would overwrite the input or another output,
 /// which would corrupt the second pass or lose results. Existing files of
 /// any kind (including /dev/stdout or a pipe) are compared by device and
@@ -214,13 +155,7 @@ fn check_distinct_paths(cli: &Cli) -> io::Result<()> {
             Err(e) => Err(with_path(e, path)),
         }
     };
-    let input = if cli.input == Path::new("-") {
-        Path::new("/dev/stdin")
-    } else {
-        cli.input.as_path()
-    };
-    let mut paths = vec![input];
-    paths.extend(cli.output.as_deref());
+    let mut paths = vec![cli.input.as_path(), cli.output.as_path()];
     paths.extend(cli.assignments.as_deref());
     paths.extend(cli.stats.as_deref());
     #[cfg(feature = "debug-log")]
@@ -267,44 +202,29 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     };
     dedup_params.validate()?;
     let minimizer_params = OntMinimizerParams::new(cli.kmer_len, cli.window_len, cli.num_windows)?;
-    let rereads = cli.output.is_some() || cli.stats.is_some();
-    if cli.input == Path::new("-") && (rereads || cli.assignments.is_none()) {
-        return Err("stdin requires --assignments without --output or --stats".into());
-    }
-    if !rereads && cli.assignments.is_none() {
-        return Err("provide --output, --assignments or --stats".into());
-    }
-    // `-` means stdin only; write outputs to a path such as /dev/stdout.
-    #[cfg(feature = "debug-log")]
-    let outputs = [&cli.output, &cli.assignments, &cli.stats, &cli.debug_log];
-    #[cfg(not(feature = "debug-log"))]
-    let outputs = [&cli.output, &cli.assignments, &cli.stats];
-    if outputs.iter().any(|p| p.as_deref() == Some(Path::new("-"))) {
+    // Refuse `-` rather than create a file with that name.
+    let outputs = [
+        Some(&cli.output),
+        cli.assignments.as_ref(),
+        cli.stats.as_ref(),
+        #[cfg(feature = "debug-log")]
+        cli.debug_log.as_ref(),
+    ];
+    if outputs.into_iter().flatten().any(|p| p == Path::new("-")) {
         return Err("outputs need a path; use /dev/stdout instead of -".into());
     }
-    if rereads
-        && !std::fs::metadata(&cli.input)
-            .map_err(|e| with_path(e, &cli.input))?
-            .is_file()
+    if !std::fs::metadata(&cli.input)
+        .map_err(|e| with_path(e, &cli.input))?
+        .is_file()
     {
-        return Err(format!("{}: --output and --stats require a regular file input; use --assignments alone for streams", cli.input.display()).into());
+        return Err(format!(
+            "{}: input must be a regular file, because it is read more than once",
+            cli.input.display()
+        )
+        .into());
     }
     check_distinct_paths(&cli)?;
-    let tsv = cli.tsv_columns();
-    let mut reader = open_input(&cli.input, tsv.as_ref())?;
-    // Appending a second copy of the annotation columns would leave
-    // downstream readers to pick one, possibly the stale one, so refuse.
-    if let (Some(header), Some(_)) = (reader.tsv_header(), &cli.output) {
-        for name in ANNOTATION_COLUMNS {
-            if header.split(|&b| b == b'\t').any(|f| f == name.as_bytes()) {
-                return Err(format!(
-                    "{}: input already has a {name} column; remove the existing annotation columns before rerunning",
-                    cli.input.display()
-                )
-                .into());
-            }
-        }
-    }
+    let mut reader = open_input(&cli.input)?;
 
     eprintln!("Pass 1: Building deduplication index...");
     let mut ctx = OntDedupContext::new(dedup_params, minimizer_params);
@@ -365,79 +285,46 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         write().map_err(|e| with_path(e, path))?;
     }
 
-    if cli.output.is_none() && cli.stats.is_none() {
-        eprintln!("Done!");
-        return Ok(());
-    }
-    // TSV rows name their exemplar by ID and carry group sizes, and stats
-    // compare reads with their exemplar's sequence, so collect those first.
-    // FASTQ output alone needs neither.
-    let need_ids = tsv.is_some() && cli.output.is_some();
-    let (group_sizes, exemplars) = if need_ids || cli.stats.is_some() {
+    // Stats compare reads with their exemplar's sequence, so collect those
+    // first.
+    let (group_sizes, exemplar_seqs) = if cli.stats.is_some() {
         let mut group_sizes = vec![0u32; total];
         for idx in 0..total {
             group_sizes[ctx.get_exemplar_index(idx)] += 1;
         }
         eprintln!("Collecting exemplars...");
-        let exemplars = collect_exemplars(&cli, &ctx, &group_sizes, need_ids)?;
-        (group_sizes, exemplars)
+        let seqs = collect_exemplar_seqs(&cli.input, &group_sizes)?;
+        (group_sizes, seqs)
     } else {
         (Vec::new(), HashMap::new())
     };
 
-    eprintln!("Pass 2: Writing output...");
-    let mut reader = open_input(&cli.input, tsv.as_ref())?;
+    eprintln!("Pass 2: Writing exemplars to output...");
+    let mut reader = open_input(&cli.input)?;
     reader.check_quality = false;
-    let mut output = match &cli.output {
-        Some(path) => Some(Output::create(path).map_err(|e| with_path(e, path))?),
-        None => None,
-    };
-    let mut stats_output = match &cli.stats {
-        Some(path) => Some(Output::create(path).map_err(|e| with_path(e, path))?),
-        None => None,
-    };
-    let output_err = |e| with_path(e, cli.output.as_deref().unwrap_or(Path::new("")));
+    let output_err = |e| with_path(e, &cli.output);
     let stats_err = |e| with_path(e, cli.stats.as_deref().unwrap_or(Path::new("")));
-    if let (Some(output), Some(header)) = (&mut output, reader.tsv_header()) {
-        let writer = output.writer();
-        writer
-            .write_all(header)
-            .and_then(|()| writeln!(writer, "\t{}", ANNOTATION_COLUMNS.join("\t")))
-            .map_err(output_err)?;
-    }
+    let mut output = Output::create(&cli.output).map_err(output_err)?;
+    let mut stats_output = match &cli.stats {
+        Some(path) => Some(Output::create(path).map_err(stats_err)?),
+        None => None,
+    };
     if let Some(out) = &mut stats_output {
         writeln!(out.writer(), "{}", stats::HEADER).map_err(stats_err)?;
     }
     let mut stats_writer = StatsWriter::new(&ctx, &group_sizes);
     let (mut idx, mut written) = (0, 0);
-    let mut extra = Vec::new();
     while reader.next_record().map_err(|e| with_path(e, &cli.input))? {
         if idx >= total {
             idx += 1;
             continue;
         }
         let exemplar = ctx.get_exemplar_index(idx);
-        let is_exemplar = exemplar == idx;
-        if let Some(output) = &mut output
-            && (tsv.is_some() || is_exemplar)
-        {
-            extra.clear();
-            if tsv.is_some() {
-                extra.push(b'\t');
-                extra.extend_from_slice(&exemplars[&exemplar].id);
-                if is_exemplar {
-                    write!(extra, "\t{}", group_sizes[idx])?;
-                } else {
-                    extra.extend_from_slice(b"\tNA");
-                }
-            }
-            reader
-                .write_record(output.writer(), &extra)
-                .map_err(output_err)?;
+        if exemplar == idx {
+            reader.write_record(output.writer()).map_err(output_err)?;
             written += 1;
         }
         if let Some(out) = &mut stats_output {
-            let exemplar_seq = exemplars.get(&exemplar).and_then(|e| e.seq.as_deref());
             stats_writer
                 .write_row(
                     out.writer(),
@@ -445,7 +332,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     reader.id(),
                     reader.seq(),
                     reader.qual(),
-                    exemplar_seq,
+                    exemplar_seqs.get(&exemplar).map(Vec::as_slice),
                 )
                 .map_err(stats_err)?;
         }
@@ -454,14 +341,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     if idx != n_reads {
         return Err(format!("input changed between passes ({n_reads} then {idx} reads)").into());
     }
-    if let Some(output) = output {
-        output.finish().map_err(output_err)?;
-        if tsv.is_some() {
-            eprintln!("  Wrote {written} rows");
-        } else {
-            eprintln!("  Wrote {written} exemplar reads");
-        }
-    }
+    output.finish().map_err(output_err)?;
+    eprintln!("  Wrote {written} exemplar reads");
     if let Some(out) = stats_output {
         out.finish().map_err(stats_err)?;
         stats_writer.report();
@@ -470,68 +351,18 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// What later passes need to know about an exemplar read.
-#[derive(Default)]
-struct Exemplar {
-    /// Read ID, if requested.
-    id: Vec<u8>,
-    /// Normalized sequence, for exemplars of clusters with other members
-    /// when writing stats.
-    seq: Option<Vec<u8>>,
-}
-
-/// Refuse exemplars that share an ID, since `sim_dup_exemplar` would then
-/// merge their groups for anything grouping rows by it.
-fn check_unique_ids(exemplars: &HashMap<usize, Exemplar>) -> io::Result<()> {
-    let mut by_id: Vec<(&[u8], usize)> = exemplars
-        .iter()
-        .map(|(&idx, exemplar)| (exemplar.id.as_slice(), idx))
-        .collect();
-    by_id.sort_unstable();
-    match by_id.windows(2).find(|pair| pair[0].0 == pair[1].0) {
-        Some(pair) => Err(invalid(&format!(
-            "TSV lines {} and {}: exemplars of different groups share the ID '{}', \
-             so sim_dup_exemplar could not tell the groups apart",
-            pair[0].1 + 2,
-            pair[1].1 + 2,
-            String::from_utf8_lossy(pair[0].0)
-        ))),
-        None => Ok(()),
-    }
-}
-
-/// Reread the input to collect exemplar IDs (if `ids`) and, for stats, the
-/// sequences of exemplars of clusters with more than one read.
-fn collect_exemplars(
-    cli: &Cli,
-    ctx: &OntDedupContext,
-    group_sizes: &[u32],
-    ids: bool,
-) -> io::Result<HashMap<usize, Exemplar>> {
+/// Reread the input to collect the normalized sequences of exemplars of
+/// clusters with more than one read.
+fn collect_exemplar_seqs(input: &Path, group_sizes: &[u32]) -> io::Result<HashMap<usize, Vec<u8>>> {
     let total = group_sizes.len();
-    let mut reader = open_input(&cli.input, cli.tsv_columns().as_ref())?;
+    let mut reader = open_input(input)?;
     reader.check_quality = false;
-    let mut exemplars = HashMap::new();
+    let mut seqs = HashMap::new();
     let mut idx = 0;
-    while idx < total && reader.next_record().map_err(|e| with_path(e, &cli.input))? {
-        if ctx.get_exemplar_index(idx) == idx {
-            let seq = (cli.stats.is_some() && group_sizes[idx] > 1)
-                .then(|| stats::normalize(reader.seq()));
-            if ids || seq.is_some() {
-                let id = if ids {
-                    if reader.id().is_empty() {
-                        return Err(invalid(&format!(
-                            "TSV line {}: exemplar has an empty ID, so \
-                             sim_dup_exemplar could not name its group",
-                            idx + 2
-                        )));
-                    }
-                    reader.id().to_vec()
-                } else {
-                    Vec::new()
-                };
-                exemplars.insert(idx, Exemplar { id, seq });
-            }
+    while idx < total && reader.next_record().map_err(|e| with_path(e, input))? {
+        // Only exemplars have a nonzero group size.
+        if group_sizes[idx] > 1 {
+            seqs.insert(idx, stats::normalize(reader.seq()));
         }
         idx += 1;
     }
@@ -540,8 +371,5 @@ fn collect_exemplars(
             "input changed between passes ({total} then {idx} reads)"
         )));
     }
-    if ids {
-        check_unique_ids(&exemplars)?;
-    }
-    Ok(exemplars)
+    Ok(seqs)
 }
