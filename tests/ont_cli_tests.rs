@@ -663,8 +663,9 @@ fn readme_documents_every_cli_argument() {
         .filter(|w| *w != "--help")
         .collect();
     assert!(flags.len() > 15, "{flags:?}");
-    // The feature-gated flag is documented too.
-    for flag in flags.iter().copied().chain(["--debug-log"]) {
+    // The positional arguments and the feature-gated flag are documented too.
+    let others = ["INPUT`", "OUTPUT`", "--debug-log"];
+    for flag in flags.iter().copied().chain(others) {
         assert!(
             readme.contains(&format!("| `{flag}")),
             "{flag} is missing from the README argument tables"
